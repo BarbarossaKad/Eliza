@@ -13,9 +13,14 @@ Requirements:
 pip install gradio requests
 """
 
+import os
+
+# Keep ELIZA fully offline: stop Gradio from sending usage statistics.
+# Must be set before gradio is imported. Set it to "True" yourself to opt back in.
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+
 import gradio as gr
 import json
-import os
 import requests
 from datetime import datetime
 import re
@@ -57,9 +62,12 @@ def char_path(name, suffix=""):
 # ============ ENHANCED CUSTOM CSS ============
 
 CUSTOM_CSS = """
-@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;600;700&display=swap');
-
+/* System fonts only: nothing is downloaded, so ELIZA works fully offline. */
 :root {
+    --font-ui: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans',
+               Ubuntu, Cantarell, 'Helvetica Neue', Arial, sans-serif,
+               'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji';
+    --font-code: ui-monospace, 'Cascadia Code', 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
     --bg-primary: #0a0a0f;
     --bg-secondary: #151520;
     --bg-tertiary: #1e1e2e;
@@ -76,7 +84,11 @@ CUSTOM_CSS = """
 }
 
 * {
-    font-family: 'Poppins', 'Segoe UI', system-ui, sans-serif !important;
+    font-family: var(--font-ui) !important;
+}
+
+code, pre, code *, pre * {
+    font-family: var(--font-code) !important;
 }
 
 .gradio-container {

@@ -22,7 +22,7 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 |Data leaks  |✅ Impossible      |⚠️ Risk            |⚠️ Risk            |
 |Cost        |✅ Free forever    |⚠️ Freemium        |❌ $70/year        |
 |Censorship  |✅ None            |❌ Filtered        |❌ Filtered        |
-|Offline mode|✅ Yes             |❌ No              |❌ No              |
+|Offline mode|✅ Fully offline   |❌ No              |❌ No              |
 |Open source |✅ Yes             |❌ No              |❌ No              |
 |Your data   |✅ Stays on YOUR PC|❌ On their servers|❌ On their servers|
 
@@ -231,6 +231,7 @@ Characters with special symbols in their name (like `/` or `?`) are saved with t
 ✅ Runs 100% locally on your computer  
 ✅ No data sent to external servers  
 ✅ No telemetry or tracking  
+✅ Works fully offline after setup  
 ✅ All conversations stay on your PC  
 ✅ Open source - inspect the code yourself
 
@@ -240,13 +241,7 @@ Characters with special symbols in their name (like `/` or `?`) are saved with t
 ❌ Your chats are never sent anywhere except your local LLM  
 ❌ No data collection by ELIZA
 
-**Good to know:** two small things outside ELIZA's own code reach the internet. The UI font (Poppins) is loaded from Google Fonts, and Gradio sends anonymous usage statistics by default. Neither includes your chats. To turn off Gradio's statistics, start ELIZA like this:
-
-```bash
-GRADIO_ANALYTICS_ENABLED=False python eliza_v0.4.7alpha.py
-```
-
-On Windows (PowerShell): `$env:GRADIO_ANALYTICS_ENABLED="False"; python eliza_v0.4.7alpha.py`
+**Works fully offline:** once you've installed Python, the packages, Ollama, and a model, ELIZA needs no internet at all. It uses your computer's built-in fonts (nothing is downloaded from Google Fonts), and Gradio's anonymous usage statistics are turned off by default. If you ever want to send Gradio those statistics, start ELIZA with `GRADIO_ANALYTICS_ENABLED=True`.
 
 ### Network Security:
 
