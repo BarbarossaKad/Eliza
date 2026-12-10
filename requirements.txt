@@ -1,0 +1,5 @@
+# ELIZA requirements: install with  pip install -r requirements.txt
+# Gradio 6.17.3+ loads nothing from the internet. (Gradio 5.50 also works,
+# but its page fetches one small script from cdnjs.cloudflare.com.)
+gradio>=6.17.3,<7
+requests>=2.28

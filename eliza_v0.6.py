@@ -14,6 +14,10 @@ CHANGELOG v0.6:
   the model's context, instead of only the last 5 exchanges)
 - Improved: Uses Ollama's chat API with proper turns, so chat models stay
   in character instead of acting like assistants
+- NEW: Character greetings: every chat opens with the character's first message
+- NEW: Regenerate replies and swipe between versions (◀ ▶)
+- NEW: Edit any message, delete single messages, undo your last message
+- NEW: Your Persona tab: your name and description, known to every character
 - Improved: {{char}} and {{user}} placeholders in character fields
 - NEW: "Are you sure?" prompts before deleting characters, chats, or memories
 - Improved: Dark theme with neon accents
@@ -25,7 +29,7 @@ CHANGELOG v0.6:
 - Fixed: Saves can no longer leave half-written character files
 
 Requirements:
-pip install gradio requests
+pip install -r requirements.txt   (gradio>=6.17.3, requests)
 """
 
 import os
@@ -59,13 +63,17 @@ LLM_BACKENDS = {
 # RAM/VRAM. 8192 suits most 3B-8B models; raise it if you have memory to spare.
 MAX_CONTEXT_TOKENS = 8192
 
-# Chats kept on disk per character (the model sees as many as fit above)
-MAX_SAVED_EXCHANGES = 1000
+# Chat messages kept on disk per character (the model sees as many as fit above)
+MAX_SAVED_MESSAGES = 2000
+
+# Your persona (your name and description), shared by all characters
+PERSONA_FILE = "persona.json"
 
 # Global state
 characters = {}
 chat_histories = {}
 character_memories = {}
+persona = {"name": "", "description": ""}
 active_llm = None
 available_models = []
 
@@ -213,6 +221,18 @@ textarea:focus, input:focus {
     font-size: 32px !important;
     margin-right: 15px !important;
     box-shadow: 0 4px 15px var(--accent-glow) !important;
+}
+
+.reply-controls {
+    align-items: center !important;
+    gap: 6px !important;
+}
+
+.swipe-label {
+    color: var(--text-secondary);
+    font-size: 13px;
+    text-align: center;
+    min-height: 1em;
 }
 
 /* Roleplay actions (*smiles*) shown in a softer colour, like Character.ai */
@@ -650,7 +670,7 @@ def _no_change(msg, name_value=None):
     keep = gr.update()
     return msg, keep, keep, keep, (name_value if name_value is not None else keep)
 
-def create_character(name, personality, backstory, appearance, example_dialogue):
+def create_character(name, personality, backstory, appearance, example_dialogue, greeting=""):
     if not name or not name.strip():
         return _no_change("<div class='alert alert-error'>❌ Name cannot be empty</div>")
     
@@ -668,12 +688,14 @@ def create_character(name, personality, backstory, appearance, example_dialogue)
         "backstory": backstory.strip() if backstory else "",
         "appearance": appearance.strip() if appearance else "",
         "example_dialogue": example_dialogue.strip() if example_dialogue else "",
+        "greeting": greeting.strip() if greeting else "",
         "created": datetime.now().isoformat(),
         "avatar": get_character_avatar(name)
     }
     
     chat_histories[name] = []
     character_memories[name] = MemoryBank(name)
+    ensure_greeting(name)
     
     try:
         save_character_to_file(name)
@@ -734,10 +756,7 @@ def load_characters_from_files():
                     history_file = char_path(name, "_history")
                     if os.path.exists(history_file):
                         with open(history_file, 'r', encoding='utf-8') as hf:
-                            chat_histories[name] = [
-                                (pair[0], pair[1]) for pair in json.load(hf)
-                                if isinstance(pair, (list, tuple)) and len(pair) == 2
-                            ]
+                            chat_histories[name] = normalize_history(json.load(hf))
                     else:
                         chat_histories[name] = []
                     
@@ -915,31 +934,118 @@ def tag_moment(character_name, moment_text, tags_text):
 
 # ============ CHAT FUNCTIONS ============
 
+def user_name():
+    """The user's name from their persona, or "User"."""
+    return persona.get("name", "").strip() or "User"
+
+def fill_placeholders(text, char_name, user=None):
+    """Support {{char}} / {{user}} placeholders used by shared character cards."""
+    user = user or user_name()
+    for tag, value in (("{{char}}", char_name), ("<BOT>", char_name), ("{{user}}", user), ("<USER>", user)):
+        text = re.sub(re.escape(tag), lambda _m, v=value: v, text, flags=re.IGNORECASE)
+    return text
+
+# ---------- Persona ----------
+
+def load_persona():
+    if os.path.exists(PERSONA_FILE):
+        try:
+            with open(PERSONA_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            persona["name"] = str(data.get("name", ""))
+            persona["description"] = str(data.get("description", ""))
+        except Exception as e:
+            print(f"Error loading {PERSONA_FILE}: {e}")
+
+def save_persona(name, description):
+    persona["name"] = (name or "").strip()
+    persona["description"] = (description or "").strip()
+    try:
+        write_json_safely(PERSONA_FILE, persona)
+    except Exception as e:
+        return f"<div class='alert alert-error'>❌ Failed to save: {esc(e)}</div>"
+    who = esc(persona["name"]) if persona["name"] else "User"
+    return f"<div class='alert alert-success'>✅ Saved! Characters will now know you as <strong>{who}</strong>.</div>"
+
+# ---------- Chat history ----------
+# A chat is a list of messages:
+#   {"role": "user", "content": "..."}
+#   {"role": "assistant", "content": "...", "swipes": ["...", "..."], "swipe": 0}
+# "swipes" holds every version of a reply (from Regenerate); "content" is the one shown.
+
+def normalize_history(raw):
+    """Read a saved chat, converting the old [user, reply] pair format."""
+    history = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            history.append({"role": "user", "content": str(item[0])})
+            history.append({"role": "assistant", "content": str(item[1])})
+        elif isinstance(item, dict) and item.get("role") in ("user", "assistant"):
+            message = {"role": item["role"], "content": str(item.get("content", ""))}
+            if item["role"] == "assistant" and isinstance(item.get("swipes"), list) and item["swipes"]:
+                message["swipes"] = [str(x) for x in item["swipes"]]
+                message["swipe"] = min(max(int(item.get("swipe", 0)), 0), len(message["swipes"]) - 1)
+                message["content"] = message["swipes"][message["swipe"]]
+            history.append(message)
+    return history
+
+def ensure_greeting(character_name):
+    """Start an empty chat with the character's greeting, like Character.ai."""
+    char = characters.get(character_name)
+    if not char or chat_histories.get(character_name):
+        return False
+    greeting = (char.get("greeting") or "").strip()
+    if not greeting:
+        return False
+    chat_histories[character_name] = [
+        {"role": "assistant", "content": fill_placeholders(greeting, char["name"])}
+    ]
+    return True
+
+def load_chat_history(character_name):
+    """The chat as the Chatbot shows it."""
+    if not character_name or character_name not in characters:
+        return []
+    if ensure_greeting(character_name):
+        save_character_to_file(character_name)
+    return [{"role": m["role"], "content": m["content"]} for m in chat_histories.get(character_name, [])]
+
+def swipe_label(character_name):
+    """'Reply 2 / 3' when the last reply has alternatives."""
+    history = chat_histories.get(character_name) or []
+    if history and history[-1]["role"] == "assistant":
+        swipes = history[-1].get("swipes") or []
+        if len(swipes) > 1:
+            return f"<div class='swipe-label'>Reply {history[-1].get('swipe', 0) + 1} / {len(swipes)}</div>"
+    return "<div class='swipe-label'></div>"
+
+def _trim_history(character_name):
+    history = chat_histories.get(character_name, [])
+    if len(history) > MAX_SAVED_MESSAGES:
+        chat_histories[character_name] = history[-MAX_SAVED_MESSAGES:]
+
+# ---------- Prompt ----------
+
 def estimate_tokens(text):
     """Rough token count (about 4 characters per token for English)."""
     return len(text) // 4 + 4
-
-def fill_placeholders(text, char_name, user_name="User"):
-    """Support {{char}} / {{user}} placeholders used by shared character cards."""
-    for tag, value in (("{{char}}", char_name), ("<BOT>", char_name), ("{{user}}", user_name), ("<USER>", user_name)):
-        text = re.sub(re.escape(tag), value, text, flags=re.IGNORECASE)
-    return text
 
 def build_system_prompt(character_name):
     """The character sheet and roleplay rules the model reads before the chat."""
     char = characters[character_name]
     name = char['name']
+    user = user_name()
     memory = character_memories.get(character_name)
     
-    prompt = f"""You are {name}. You are in an ongoing, immersive roleplay chat with the user, and you write only {name}'s side of it.
+    prompt = f"""You are {name}. You are in an ongoing, immersive roleplay chat with {user}, and you write only {name}'s side of it.
 
 How to write:
 - Stay in character as {name} at all times. Speak and act the way {name} would, with their own opinions, feelings, moods and quirks. Don't act like a helpful AI assistant.
 - Write {name}'s dialogue as plain text, and put actions, expressions and descriptions in *asterisks*, for example: *smiles and leans back* That's a good question.
-- Never write the user's dialogue, actions, thoughts or feelings. Stop when it is the user's turn.
-- Keep the story moving: react to what the user says and does, and bring in your own ideas, questions and actions.
+- Never write {user}'s dialogue, actions, thoughts or feelings. Stop when it is {user}'s turn.
+- Keep the story moving: react to what {user} says and does, and bring in your own ideas, questions and actions.
 - Vary your replies; don't repeat earlier lines or phrases. Usually one to three short paragraphs.
-- If the user writes out of character, for example (OOC: ...) or ((...)), step out of character briefly to answer, then carry on.
+- If {user} writes out of character, for example (OOC: ...) or ((...)), step out of character briefly to answer, then carry on.
 
 ## {name}
 Personality: {char['personality']}"""
@@ -948,6 +1054,13 @@ Personality: {char['personality']}"""
         prompt += f"\nAppearance: {char['appearance']}"
     if char.get('backstory'):
         prompt += f"\nBackstory: {char['backstory']}"
+    
+    if persona.get("name") or persona.get("description"):
+        prompt += f"\n\n## {user} (the person you are talking to)"
+        if persona.get("name"):
+            prompt += f"\nName: {persona['name']}"
+        if persona.get("description"):
+            prompt += f"\nAbout them: {persona['description']}"
     
     if char.get('example_dialogue'):
         prompt += (f"\n\n## Example of how {name} talks\n"
@@ -959,29 +1072,26 @@ Personality: {char['personality']}"""
         if memory_context:
             prompt += f"\n\n## What {name} remembers\n{memory_context}"
     
-    return fill_placeholders(prompt, name)
+    return fill_placeholders(prompt, name, user)
 
-def build_messages(character_name, user_message, max_reply_tokens=200, context_tokens=MAX_CONTEXT_TOKENS):
+def build_messages(character_name, conversation, max_reply_tokens=200, context_tokens=MAX_CONTEXT_TOKENS):
     """Build the chat for the model: the character sheet, then as much of the
-    conversation as fits in the context window (newest messages first)."""
+    conversation as fits in the context window (newest messages first).
+    
+    `conversation` is the chat up to and including the message to answer.
+    """
     system = build_system_prompt(character_name)
+    budget = context_tokens - int(max_reply_tokens) - estimate_tokens(system) - 64
     
-    budget = context_tokens - int(max_reply_tokens) - estimate_tokens(system) - estimate_tokens(user_message) - 64
-    
-    earlier = []
-    for user_msg, ai_msg in reversed(chat_histories.get(character_name, [])):
-        cost = estimate_tokens(user_msg) + estimate_tokens(ai_msg)
-        if cost > budget:
+    included = []
+    for i, message in enumerate(reversed(conversation)):
+        cost = estimate_tokens(message["content"])
+        if cost > budget and i > 0:  # always include the latest message
             break
         budget -= cost
-        earlier[:0] = [
-            {"role": "user", "content": user_msg},
-            {"role": "assistant", "content": ai_msg},
-        ]
+        included.insert(0, {"role": message["role"], "content": message["content"]})
     
-    return ([{"role": "system", "content": system}]
-            + earlier
-            + [{"role": "user", "content": user_message}])
+    return [{"role": "system", "content": system}] + included
 
 def clean_reply(reply, char_name):
     """Remove a leading "Name:" some models add, and stray whitespace."""
@@ -993,38 +1103,13 @@ def clean_reply(reply, char_name):
         reply = reply[prefix.end():]
     return reply.strip()
 
-def pairs_to_messages(pairs):
-    """Convert stored (user, ai) pairs into the Chatbot 'messages' format."""
-    messages = []
-    for user_msg, ai_msg in pairs:
-        messages.append({"role": "user", "content": user_msg})
-        messages.append({"role": "assistant", "content": ai_msg})
-    return messages
+# ---------- Talking to the model ----------
 
-def _with_exchange(history, user_message, reply):
-    return list(history or []) + [
-        {"role": "user", "content": user_message},
-        {"role": "assistant", "content": reply},
-    ]
-
-def chat_with_character(character_name, user_message, history, model, temperature, max_tokens, auto_memory):
-    """Stream the character's reply into the chat as it is written.
-    
-    Yields (chat, text box, model dropdown) updates. If the user presses Stop,
-    whatever was written so far is kept and saved.
-    """
-    history = list(history or [])
+def _check_ready(character_name, model):
+    """Returns (model, model_update, error_message)."""
     model_update = gr.update()
-    
-    if not user_message or not user_message.strip():
-        yield history, "", model_update
-        return
-    
-    user_message = user_message.strip()
-    
     if not character_name or character_name not in characters:
-        yield _with_exchange(history, user_message, "❌ Please select a character first."), user_message, model_update
-        return
+        return model, model_update, "❌ Please select a character first."
     
     # Ollama may have been started after ELIZA: look for it again before giving up
     if not active_llm or not model or model == "No models":
@@ -1034,88 +1119,219 @@ def chat_with_character(character_name, user_message, history, model, temperatur
             model_update = gr.update(choices=available_models, value=model)
     
     if not active_llm:
-        yield _with_exchange(history, user_message,
-            "❌ Can't find Ollama. Start Ollama, then send your message again."), user_message, model_update
-        return
-    
+        return model, model_update, "❌ Can't find Ollama. Start Ollama, then try again."
     if not model or model == "No models":
-        yield _with_exchange(history, user_message,
-            "❌ Ollama is running but has no models. Run `ollama pull llama3.2`, then send again."), user_message, model_update
-        return
-    
-    char_display_name = characters[character_name]['name']
-    
-    # Show the user's message straight away, with a typing indicator
-    yield _with_exchange(history, user_message, "…"), "", model_update
-    
+        return model, model_update, "❌ Ollama is running but has no models. Run `ollama pull llama3.2`, then try again."
+    return model, model_update, None
+
+def _stream_reply(character_name, conversation, model, temperature, max_tokens):
+    """Yield the growing, cleaned-up reply to the last message in `conversation`."""
+    char_name = characters[character_name]['name']
+    client = LocalLLMClient(active_llm)
+    # Use the full MAX_CONTEXT_TOKENS unless the model was built for less
+    context = min(MAX_CONTEXT_TOKENS, client.context_length(model) or MAX_CONTEXT_TOKENS)
+    messages = build_messages(character_name, conversation, max_tokens, context)
     reply = ""
-    saved = False
-    _replying.add(character_name)
-    try:
-        client = LocalLLMClient(active_llm)
-        # Use the full MAX_CONTEXT_TOKENS unless the model was built for less
-        context = min(MAX_CONTEXT_TOKENS, client.context_length(model) or MAX_CONTEXT_TOKENS)
-        messages = build_messages(character_name, user_message, max_tokens, context)
-        for piece in client.generate_stream(
-            messages, model, temperature, max_tokens,
-            stop=["\nUser:"],
-            num_ctx=context
-        ):
-            reply += piece
-            yield _with_exchange(history, user_message, clean_reply(reply, char_display_name) or "…"), "", gr.update()
-        
-        reply = clean_reply(reply, char_display_name) or "…"
-        _save_exchange(character_name, user_message, reply, auto_memory)
-        saved = True
-        yield _with_exchange(history, user_message, reply), "", gr.update()
-    
-    except Exception as e:
-        saved = True  # nothing to save; put the message back so it can be resent
-        partial = clean_reply(reply, char_display_name)
-        error_text = f"{partial}\n\n❌ {e}" if partial else f"❌ {e}"
-        yield _with_exchange(history, user_message, error_text), user_message, gr.update()
-    
-    finally:
-        # Reached without saving when the user presses Stop mid-reply
-        if not saved and reply.strip():
-            _save_exchange(character_name, user_message, clean_reply(reply, char_display_name), auto_memory)
-        _replying.discard(character_name)
+    for piece in client.generate_stream(
+        messages, model, temperature, max_tokens,
+        stop=[f"\n{user_name()}:", "\nUser:"],
+        num_ctx=context
+    ):
+        reply += piece
+        yield clean_reply(reply, char_name)
+
+def _display(history, extra=None):
+    shown = [{"role": m["role"], "content": m["content"]} for m in history]
+    return shown + (extra or [])
 
 # Characters whose reply is being written right now
 _replying = set()
+
+def chat_with_character(character_name, user_message, model, temperature, max_tokens, auto_memory):
+    """Send a message and stream the character's reply into the chat.
+    
+    Yields (chat, text box, model dropdown, reply counter). If the user presses
+    Stop, whatever was written so far is kept.
+    """
+    if not user_message or not user_message.strip():
+        yield gr.update(), "", gr.update(), gr.update()
+        return
+    user_message = user_message.strip()
+    
+    model, model_update, error = _check_ready(character_name, model)
+    if error:
+        history = chat_histories.get(character_name, []) if character_name in characters else []
+        yield (_display(history, [{"role": "user", "content": user_message}, {"role": "assistant", "content": error}]),
+               user_message, model_update, gr.update())
+        return
+    
+    history = chat_histories.setdefault(character_name, [])
+    history.append({"role": "user", "content": user_message})
+    yield _display(history, [{"role": "assistant", "content": "…"}]), "", model_update, swipe_label(None)
+    
+    reply = ""
+    finished = False
+    _replying.add(character_name)
+    try:
+        for reply in _stream_reply(character_name, history, model, temperature, max_tokens):
+            yield _display(history, [{"role": "assistant", "content": reply or "…"}]), "", gr.update(), gr.update()
+        
+        reply = reply or "…"
+        history.append({"role": "assistant", "content": reply, "swipes": [reply], "swipe": 0})
+        if auto_memory:
+            extract_memories_from_conversation(character_name, user_message, reply)
+        finished = True
+        yield _display(history), "", gr.update(), swipe_label(character_name)
+    
+    except Exception as e:
+        # Take the message back out and return it to the text box so it can be resent
+        finished = True
+        if history and history[-1] == {"role": "user", "content": user_message}:
+            history.pop()
+        error_text = f"{reply}\n\n❌ {e}" if reply else f"❌ {e}"
+        yield (_display(history, [{"role": "user", "content": user_message}, {"role": "assistant", "content": error_text}]),
+               user_message, gr.update(), swipe_label(character_name))
+    
+    finally:
+        # Reached without finishing when the user presses Stop mid-reply:
+        # keep the message and whatever the character had written
+        if not finished and character_name in characters:
+            if reply:
+                history.append({"role": "assistant", "content": reply, "swipes": [reply], "swipe": 0})
+                if auto_memory:
+                    extract_memories_from_conversation(character_name, user_message, reply)
+        if character_name in characters:
+            _trim_history(character_name)
+            save_character_to_file(character_name)
+        _replying.discard(character_name)
+
+def regenerate_reply(character_name, model, temperature, max_tokens):
+    """Write another version of the last reply (Character.ai-style swipe).
+    
+    The old versions are kept; use ◀ ▶ to flip between them.
+    """
+    history = chat_histories.get(character_name) or []
+    if not history or (history[-1]["role"] == "assistant" and len(history) < 2):
+        yield load_chat_history(character_name), gr.update(), gr.update()
+        return  # nothing to regenerate (empty chat or only the greeting)
+    
+    model, model_update, error = _check_ready(character_name, model)
+    if error:
+        yield _display(history, [{"role": "assistant", "content": error}]), model_update, gr.update()
+        return
+    
+    if history[-1]["role"] == "assistant":
+        target = history[-1]
+        target.setdefault("swipes", [target["content"]])
+        target.setdefault("swipe", 0)
+        conversation = history[:-1]
+    else:
+        target = None  # last message is the user's (e.g. reply was stopped early)
+        conversation = history
+    
+    shown = history[:-1] if target else history
+    yield _display(shown, [{"role": "assistant", "content": "…"}]), model_update, swipe_label(None)
+    
+    reply = ""
+    _replying.add(character_name)
+    try:
+        for reply in _stream_reply(character_name, conversation, model, temperature, max_tokens):
+            yield _display(shown, [{"role": "assistant", "content": reply or "…"}]), gr.update(), gr.update()
+    except Exception as e:
+        yield _display(history, [{"role": "assistant", "content": f"❌ {e}"}]), gr.update(), swipe_label(character_name)
+        reply = ""
+        return
+    finally:
+        # Also runs on Stop: keep the new version if anything was written
+        if reply and character_name in characters:
+            if target is None:
+                history.append({"role": "assistant", "content": reply, "swipes": [reply], "swipe": 0})
+            else:
+                target["swipes"].append(reply)
+                target["swipe"] = len(target["swipes"]) - 1
+                target["content"] = reply
+            save_character_to_file(character_name)
+        _replying.discard(character_name)
+    
+    yield _display(history), gr.update(), swipe_label(character_name)
+
+def swipe(character_name, direction):
+    """Flip between versions of the last reply (direction -1 or +1)."""
+    history = chat_histories.get(character_name) or []
+    if history and history[-1]["role"] == "assistant" and len(history[-1].get("swipes") or []) > 1:
+        last = history[-1]
+        last["swipe"] = (last.get("swipe", 0) + direction) % len(last["swipes"])
+        last["content"] = last["swipes"][last["swipe"]]
+        save_character_to_file(character_name)
+    return load_chat_history(character_name), swipe_label(character_name)
+
+def edit_message(character_name, edit: gr.EditData):
+    """Save an edit made with the pencil button on a message."""
+    history = chat_histories.get(character_name) or []
+    index = edit.index if isinstance(edit.index, int) else (edit.index[0] if edit.index else None)
+    new_text = edit.value if isinstance(edit.value, str) else str(edit.value or "")
+    if index is not None and 0 <= index < len(history) and new_text.strip():
+        message = history[index]
+        message["content"] = new_text.strip()
+        if message.get("swipes"):
+            message["swipes"][message.get("swipe", 0)] = message["content"]
+        save_character_to_file(character_name)
+    return load_chat_history(character_name)
+
+def undo_last(character_name, undo: gr.UndoData):
+    """Undo button: remove your last message and the reply, and put your text back."""
+    history = chat_histories.get(character_name) or []
+    index = undo.index if isinstance(undo.index, int) else None
+    if index is None or not (0 <= index < len(history)) or history[index]["role"] != "user":
+        return load_chat_history(character_name), gr.update(), swipe_label(character_name)
+    text = history[index]["content"]
+    chat_histories[character_name] = history[:index]
+    save_character_to_file(character_name)
+    return load_chat_history(character_name), text, swipe_label(character_name)
+
+def select_message(character_name, evt: gr.SelectData):
+    """Clicking a message selects it so it can be deleted."""
+    history = chat_histories.get(character_name) or []
+    index = evt.index if isinstance(evt.index, int) else (evt.index[0] if isinstance(evt.index, (list, tuple)) and evt.index else None)
+    if index is None or not (0 <= index < len(history)):
+        return None, _delete_button_idle()
+    message = history[index]
+    who = "your message" if message["role"] == "user" else f"{characters[character_name]['name']}'s message"
+    preview = message["content"].replace("\n", " ")
+    preview = preview[:40] + "…" if len(preview) > 40 else preview
+    return index, gr.update(value=f"🗑️ Delete {who}: “{preview}”", interactive=True, variant="stop")
+
+DELETE_IDLE_LABEL = "🗑️ Click a message to delete it"
+
+def _delete_button_idle():
+    return gr.update(value=DELETE_IDLE_LABEL, interactive=False, variant="secondary")
+
+def delete_message(character_name, index):
+    """Delete one message from the chat."""
+    if not character_name or index is None:  # cancelled in the confirmation dialog
+        return gr.update(), gr.update(), gr.update(), gr.update()
+    history = chat_histories.get(character_name) or []
+    if character_name and isinstance(index, int) and 0 <= index < len(history):
+        del history[index]
+        save_character_to_file(character_name)
+    return load_chat_history(character_name), None, _delete_button_idle(), swipe_label(character_name)
 
 def after_stop(character_name, wait_seconds=5):
     """After Stop: wait for the cut-off reply to be saved, then show the saved chat."""
     deadline = time.time() + wait_seconds
     while character_name in _replying and time.time() < deadline:
         time.sleep(0.05)
-    return load_chat_history(character_name), get_character_info(character_name)
-
-def _save_exchange(character_name, user_message, reply, auto_memory):
-    if character_name not in characters:
-        return  # deleted while the reply was being written
-    chat_histories.setdefault(character_name, []).append((user_message, reply))
-    
-    if auto_memory:
-        extract_memories_from_conversation(character_name, user_message, reply)
-    
-    if len(chat_histories[character_name]) > MAX_SAVED_EXCHANGES:
-        chat_histories[character_name] = chat_histories[character_name][-MAX_SAVED_EXCHANGES:]
-    
-    save_character_to_file(character_name)
+    return load_chat_history(character_name), get_character_info(character_name), swipe_label(character_name)
 
 def clear_chat(character_name):
+    """Start the chat over (from the greeting, if the character has one)."""
     if not character_name:
-        return gr.update()  # cancelled in the confirmation dialog
-    if character_name in chat_histories:
+        return gr.update(), gr.update()  # cancelled in the confirmation dialog
+    if character_name in characters:
         chat_histories[character_name] = []
+        ensure_greeting(character_name)
         save_character_to_file(character_name)
-    return []
-
-def load_chat_history(character_name):
-    if character_name and character_name in chat_histories:
-        return pairs_to_messages(chat_histories[character_name])
-    return []
+    return load_chat_history(character_name), swipe_label(character_name)
 
 # ============ BACKEND MANAGEMENT ============
 
@@ -1189,6 +1405,7 @@ def confirm_js(question):
     q = json.dumps(question)
     return f"(name) => (name && confirm({q}.replace('{{name}}', name))) ? name : null"
 
+load_persona()
 load_characters_from_files()
 detect_startup_backend()
 
@@ -1197,7 +1414,15 @@ detect_startup_backend()
 FORCE_DARK_JS = "() => { document.body.classList.add('dark'); document.documentElement.classList.add('dark'); }"
 _GRADIO_STYLE = {"css": CUSTOM_CSS, "theme": gr.themes.Base(), "js": FORCE_DARK_JS}
 _BLOCKS_TAKES_CSS = "css" in inspect.signature(gr.Blocks.__init__).parameters and int(gr.__version__.split(".")[0]) < 6
-_CHATBOT_KWARGS = {"type": "messages"} if "type" in inspect.signature(gr.Chatbot.__init__).parameters else {}
+_CHATBOT_PARAMS = inspect.signature(gr.Chatbot.__init__).parameters
+_CHATBOT_KWARGS = {"type": "messages"} if "type" in _CHATBOT_PARAMS else {}
+if "editable" in _CHATBOT_PARAMS:
+    _CHATBOT_KWARGS["editable"] = "all"  # pencil button to edit any message
+# No "share" button: it uploads to Hugging Face, and ELIZA stays offline
+if "buttons" in _CHATBOT_PARAMS:
+    _CHATBOT_KWARGS["buttons"] = ["copy"]
+elif "show_share_button" in _CHATBOT_PARAMS:
+    _CHATBOT_KWARGS["show_share_button"] = False
 
 # ============ UI CONSTRUCTION ============
 
@@ -1261,6 +1486,10 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
                     gr.Markdown("---")
                     
                     clear_btn = gr.Button("🗑️ Clear Chat", variant="secondary", size="lg")
+                    gr.Markdown(
+                        "<small>💡 Hover a message to ✏️ edit it. Click a message, then 🗑️ under the chat, to delete it. "
+                        "Under the last reply: 🔄 writes a new version, ↩️ takes back your last message.</small>"
+                    )
                 
                 with gr.Column(scale=3):
                     chatbot = gr.Chatbot(
@@ -1269,6 +1498,15 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
                         height=650,
                         **_CHATBOT_KWARGS
                     )
+                    
+                    with gr.Row(elem_classes="reply-controls"):
+                        swipe_prev_btn = gr.Button("◀", size="sm", min_width=40, scale=0)
+                        swipe_info = gr.HTML(swipe_label(get_character_list()[0] if get_character_list() else None))
+                        swipe_next_btn = gr.Button("▶", size="sm", min_width=40, scale=0)
+                        regen_btn = gr.Button("🔄 Regenerate", size="sm", scale=0, min_width=130)
+                    
+                    selected_message = gr.State(None)
+                    delete_msg_btn = gr.Button(DELETE_IDLE_LABEL, variant="secondary", size="sm", interactive=False)
                     
                     with gr.Row():
                         msg_input = gr.Textbox(
@@ -1282,31 +1520,60 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
                             stop_btn = gr.Button("⏹ Stop", variant="secondary", size="sm")
             
             character_select.change(
-                fn=lambda name: (get_character_info(name), load_chat_history(name)),
+                fn=lambda name: (get_character_info(name), load_chat_history(name), swipe_label(name),
+                                 None, _delete_button_idle()),
                 inputs=[character_select],
-                outputs=[character_info_display, chatbot]
+                outputs=[character_info_display, chatbot, swipe_info, selected_message, delete_msg_btn]
             )
             
             chat_events = []
             for trigger in (msg_input.submit, send_btn.click):
                 event = trigger(
                     chat_with_character,
-                    [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
-                    [chatbot, msg_input, model_select]
+                    [character_select, msg_input, model_select, temperature, max_tokens, auto_memory],
+                    [chatbot, msg_input, model_select, swipe_info]
                 )
                 event.then(get_character_info, [character_select], [character_info_display])
                 chat_events.append(event)
             
+            # Regenerate: the button, or the built-in retry button under the last reply
+            for trigger in (regen_btn.click, chatbot.retry):
+                chat_events.append(trigger(
+                    regenerate_reply,
+                    [character_select, model_select, temperature, max_tokens],
+                    [chatbot, model_select, swipe_info]
+                ))
+            
+            swipe_prev_btn.click(lambda name: swipe(name, -1), [character_select], [chatbot, swipe_info])
+            swipe_next_btn.click(lambda name: swipe(name, +1), [character_select], [chatbot, swipe_info])
+            
+            chatbot.undo(undo_last, [character_select], [chatbot, msg_input, swipe_info])
+            if hasattr(chatbot, "edit"):
+                chatbot.edit(edit_message, [character_select], [chatbot])
+            
+            # Delete one message: click it, then confirm
+            chatbot.select(select_message, [character_select], [selected_message, delete_msg_btn])
+            delete_msg_btn.click(
+                delete_message,
+                [character_select, selected_message],
+                [chatbot, selected_message, delete_msg_btn, swipe_info],
+                js="(name, index) => confirm(\"Delete this message? This can't be undone.\") ? [name, index] : [null, index]"
+            )
+            
+            # The chat's own trash button only clears the screen, so show the saved chat again;
+            # the 🗑️ Clear Chat button (with confirmation) is the real one
+            chatbot.clear(load_chat_history, [character_select], [chatbot])
+            
             # Stop keeps what the character has written so far
             # Then show exactly what was saved, so the screen and the file match.
             stop_btn.click(None, None, None, cancels=chat_events).then(
-                after_stop, [character_select], [chatbot, character_info_display]
+                after_stop, [character_select], [chatbot, character_info_display, swipe_info]
             )
             
             clear_btn.click(
                 clear_chat,
                 [character_select],
-                [chatbot],
+                [chatbot, swipe_info],
                 js=confirm_js("Clear the whole chat with {name}? This can't be undone. (Memories are kept.)")
             )
         
@@ -1422,6 +1689,12 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
                     placeholder="User: Hi!\nSarah: Hey there!",
                     lines=3
                 )
+                char_greeting = gr.Textbox(
+                    label="Greeting (Optional) - the first message, which sets the scene",
+                    placeholder="e.g., *looks up from her laptop and grins* Oh, hey {{user}}! "
+                                "Perfect timing, I just broke the build again.",
+                    lines=4
+                )
                 
                 create_btn = gr.Button("✨ Create Character", variant="primary", size="lg")
                 create_output = gr.HTML()
@@ -1469,9 +1742,36 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
             # Wired here because it updates dropdowns from every tab
             create_btn.click(
                 create_character,
-                [char_name, char_personality, char_backstory, char_appearance, char_example],
+                [char_name, char_personality, char_backstory, char_appearance, char_example, char_greeting],
                 [create_output, character_select, memory_character_select, manage_character_select, char_name]
             )
+        
+        with gr.Tab("👤 Your Persona"):
+            gr.HTML("""
+            <div class='panel-container'>
+                <h2 style='color: var(--accent-primary);'>👤 Your Persona</h2>
+                <p>Tell your characters who you are. Every character will know your name and
+                description, and <code>{{user}}</code> in character fields becomes your name.</p>
+            </div>
+            """)
+            
+            with gr.Column():
+                persona_name = gr.Textbox(
+                    label="Your Name",
+                    placeholder="e.g., Alex (leave empty to be called “User”)",
+                    value=persona.get("name", "")
+                )
+                persona_description = gr.Textbox(
+                    label="About You (Optional)",
+                    placeholder="e.g., A 28-year-old night-shift nurse who loves horror movies "
+                                "and always orders the same coffee.",
+                    value=persona.get("description", ""),
+                    lines=4
+                )
+                persona_save_btn = gr.Button("💾 Save Persona", variant="primary", size="lg")
+                persona_status = gr.HTML()
+            
+            persona_save_btn.click(save_persona, [persona_name, persona_description], [persona_status])
         
         with gr.Tab("⚙️ Setup"):
             gr.HTML("""

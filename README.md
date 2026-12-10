@@ -30,10 +30,13 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 
 ## ✨ Features
 
-- **Character Creation** - Design unique AI characters with a personality, backstory, appearance, and example dialogue
+- **Character Creation** - Design unique AI characters with a personality, backstory, appearance, example dialogue, and a greeting that opens the chat
 - **Natural Conversations** - Chat with your characters using local LLM models through [Ollama](https://ollama.ai), with replies that appear word by word
 - **Character.ai-style Roleplay** 🎭 - Characters stay in character, write actions in *asterisks*, and keep the story moving
 - **Long Conversations** - Characters see as much of the chat as your model can hold, not just the last few messages
+- **Regenerate & Swipe** 🔄 - Don't like a reply? Get a new one, and flip back and forth between versions with ◀ ▶
+- **Edit & Delete Messages** ✏️ - Fix any message, delete single messages, or take back your last one
+- **Your Persona** 👤 - Tell characters your name and a bit about yourself, once, for every character
 - **Memory System** 🧠 - Characters learn your name, job, where you're from, and what you like as you chat
 - **Memory Bank** - See what each character remembers, add facts by hand, tag important moments, or wipe their memory
 - **Multiple Characters** - Switch between characters from a dropdown; each keeps its own chat history and memories
@@ -57,7 +60,7 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 - **[Ollama](https://ollama.ai)** - runs the AI models locally
   - LM Studio and Text Generation WebUI support is planned but not working yet
 
-ELIZA works with current Gradio releases (Gradio 5 and 6).
+ELIZA needs **Gradio 6.17.3 or newer** for fully offline use (installed by `requirements.txt`). Gradio 5.50 also works, but its page loads one small script from the internet.
 
 ### Installation
 
@@ -70,7 +73,7 @@ ELIZA works with current Gradio releases (Gradio 5 and 6).
 1. **Install dependencies:**
    
    ```bash
-   pip install gradio requests
+   pip install -r requirements.txt
    ```
 1. **Install and configure Ollama** (recommended):
    
@@ -103,7 +106,16 @@ ELIZA works with current Gradio releases (Gradio 5 and 6).
 - **Backstory:** Background and history (optional)
 - **Appearance:** Physical description (optional)
 - **Example Dialogue:** Sample conversation showing their style (optional)
+- **Greeting:** The character's first message, which sets the scene (optional). Every new chat starts with it, like on Character.ai
 1. **Click “✨ Create Character”** - the character is selected and ready to chat right away, no refresh needed
+
+**Good greeting:**
+
+```
+*looks up from her laptop, three empty coffee cups beside her* Oh, hey {{user}}!
+Perfect timing. I just broke the build again and I need someone to tell me it's
+not my fault. *slides a chair over with her foot*
+```
 
 ### Chatting with Characters
 
@@ -116,7 +128,18 @@ ELIZA works with current Gradio releases (Gradio 5 and 6).
 - **Auto-learn from conversation:** Lets the character remember facts about you
 1. **Type a message and hit Enter** or click “Send ➤”. The reply appears word by word as the character “types” it
 1. **⏹ Stop** cuts a reply short. Whatever the character has written so far is kept
-1. **🗑️ Clear Chat** wipes the conversation history after you confirm (memories are kept)
+1. **🗑️ Clear Chat** starts the conversation over from the greeting, after you confirm (memories are kept)
+
+### Regenerating, Editing, and Deleting Messages
+
+- **🔄 Regenerate** (under the chat, or the 🔄 icon under the last reply) writes a new version of the last reply. Earlier versions are kept, so you can flip between them with **◀ ▶** (“Reply 2 / 3”). The version showing when you send your next message is the one that stays
+- **✏️ Edit:** hover over any message, yours or the character's, and click the pencil to change it. Handy for fixing typos or steering the story
+- **↩️ Undo** (the icon under the last reply) takes back your last message and the reply, and puts your text back in the box so you can reword it
+- **🗑️ Delete one message:** click the message, then click the 🗑️ button under the chat and confirm
+
+### Your Persona
+
+On the “👤 Your Persona” tab, enter your name and a short description of yourself (e.g. “A night-shift nurse who loves horror movies”) and click **💾 Save Persona**. Every character will know who you are, and `{{user}}` in character fields and greetings becomes your name. Leave it empty to be called “User”.
 
 ### Memory Bank
 
@@ -142,7 +165,7 @@ It skips questions (“Do you think I’m a fool?”) and everyday phrases that 
 1. **Select a character** from the dropdown
 1. **Click “❌ Delete This Character”** and confirm - this also deletes its chat history and memories
 
-Editing existing characters isn't supported yet. For now you can edit the character's `.json` file in the `characters/` folder and restart ELIZA.
+Editing existing characters (including adding a greeting) isn't supported yet. For now you can edit the character's `.json` file in the `characters/` folder and restart ELIZA.
 
 ### Tips for Better Characters
 
@@ -239,6 +262,8 @@ Eliza/
 │   ├── CharacterName.json         # Character definition
 │   ├── CharacterName_history.json # Chat history
 │   └── CharacterName_memory.json  # What the character remembers about you
+├── persona.json                 # Your persona (auto-created when you save it)
+├── requirements.txt             # Python packages ELIZA needs
 ├── LICENSE
 └── README.md
 ```
@@ -313,7 +338,7 @@ This software is a tool/platform. All AI models and generated content are provid
 
 ### Crash on startup: `unexpected keyword argument 'type'`
 
-**Solution:** You're running an older copy of ELIZA with a newer Gradio. Download the latest `eliza_v0.6.py`, which works with Gradio 5 and 6.
+**Solution:** You're running an older copy of ELIZA with a newer Gradio. Download the latest `eliza_v0.6.py` and run `pip install -r requirements.txt`.
 
 ### Slow responses (30+ seconds)
 
@@ -351,20 +376,20 @@ ELIZA 0.6 tells the model to stay in character and sends the chat as proper back
 - [x] Character memory system (facts, preferences, tagged moments)
 - [x] Memory Bank tab
 - [x] Dark game-style UI
-- [x] Gradio 5/6 support
+- [x] Works with current Gradio (6.x)
 - [x] Works fully offline after setup
 - [x] Confirmation before deleting characters, chats, or memories
 - [x] Smarter auto-learn (likes, dislikes, age; fewer junk memories)
 - [x] Streaming replies (word by word) with a Stop button
 - [x] Character.ai-style roleplay prompt, with actions in *asterisks*
 - [x] Long conversation memory (fills the model's context window)
+- [x] Character greetings (first message)
+- [x] Regenerate and swipe between reply versions
+- [x] Edit, delete, and undo messages
+- [x] Your persona
 
 ### Next (Planned)
 
-- [ ] Character greeting / first message
-- [ ] Regenerate (swipe) replies
-- [ ] Edit or delete individual messages
-- [ ] Your persona (your name and description)
 - [ ] Scenario field
 - [ ] Edit existing characters in the app
 - [ ] LM Studio and Text Generation WebUI support
@@ -460,7 +485,7 @@ This project is provided as-is with no warranties. Use at your own risk.
 
 **Version:** 0.6  
 **Last Updated:** December 2026  
-**Requires:** Python 3.10+, Gradio 5 or 6, Ollama
+**Requires:** Python 3.10+, Gradio 6.17.3+, Ollama
 
 -----
 
