@@ -19,6 +19,8 @@ import os
 import requests
 from datetime import datetime
 import re
+import html
+import inspect
 
 # ============ CONFIGURATION ============
 
@@ -37,6 +39,20 @@ chat_histories = {}
 character_memories = {}
 active_llm = None
 available_models = []
+
+CHARACTERS_DIR = "characters"
+
+def esc(text):
+    """Escape user-provided text before inserting it into HTML."""
+    return html.escape(str(text)) if text is not None else ""
+
+def safe_filename(name):
+    """Turn a character name into a safe file name (no path separators etc.)."""
+    cleaned = re.sub(r'[^\w\- ]', '_', name, flags=re.UNICODE).strip()
+    return cleaned or "character"
+
+def char_path(name, suffix=""):
+    return os.path.join(CHARACTERS_DIR, f"{safe_filename(name)}{suffix}.json")
 
 # ============ ENHANCED CUSTOM CSS ============
 
@@ -181,11 +197,32 @@ textarea:focus, input:focus {
 }
 
 .stat-number {
-    font-size: 36px;
+    font-size: 30px;
     font-weight: 700;
-    background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
+    color: var(--accent-secondary) !important;
+}
+
+.stat-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 20px;
+}
+
+.stat-grid .stat-card {
+    padding: 12px 4px;
+    min-width: 0;
+}
+
+.stat-grid .stat-label {
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.panel-container, .panel-container p, .panel-container li {
+    color: var(--text-primary) !important;
+    overflow-wrap: anywhere;
 }
 
 .stat-label {
@@ -242,7 +279,7 @@ class BackendDetector:
         try:
             response = requests.get(f"{url}{endpoint}", timeout=2)
             return response.status_code == 200
-        except:
+        except requests.RequestException:
             return False
     
     @staticmethod
@@ -261,7 +298,7 @@ class BackendDetector:
             if response.status_code == 200:
                 data = response.json()
                 return [model['name'] for model in data.get('models', [])]
-        except:
+        except (requests.RequestException, ValueError):
             pass
         return []
 
@@ -272,7 +309,12 @@ class LocalLLMClient:
         self.backend = backend_key
         self.url = LLM_BACKENDS[backend_key]['url']
     
-    def generate(self, prompt, model, temperature=0.8, max_tokens=200):
+    def generate(self, prompt, model, temperature=0.8, max_tokens=200, stop=None):
+        if self.backend != 'ollama':
+            raise Exception(f"Backend '{self.backend}' is not supported yet")
+        options = {"temperature": float(temperature), "num_predict": int(max_tokens)}
+        if stop:
+            options["stop"] = stop
         try:
             if self.backend == 'ollama':
                 response = requests.post(
@@ -281,7 +323,7 @@ class LocalLLMClient:
                         "model": model,
                         "prompt": prompt,
                         "stream": False,
-                        "options": {"temperature": temperature, "num_predict": max_tokens}
+                        "options": options
                     },
                     timeout=120
                 )
@@ -394,20 +436,26 @@ def extract_memories_from_conversation(character_name, user_message, ai_response
 
 def get_character_avatar(name):
     avatars = ["👤", "🎭", "🦊", "🐺", "🦁", "🐯", "🐱", "🐶", "🐼", "🐨"]
+    if not name:
+        return avatars[0]
     index = (ord(name[0].upper()) - 65) % len(avatars)
     return avatars[index]
 
+def _no_change(msg, name_value=None):
+    keep = gr.update()
+    return msg, keep, keep, keep, (name_value if name_value is not None else keep)
+
 def create_character(name, personality, backstory, appearance, example_dialogue):
     if not name or not name.strip():
-        return "<div class='alert alert-error'>❌ Name cannot be empty</div>", gr.Dropdown(), ""
+        return _no_change("<div class='alert alert-error'>❌ Name cannot be empty</div>")
     
     name = name.strip()
     
     if not personality or not personality.strip():
-        return "<div class='alert alert-error'>❌ Personality is required!</div>", gr.Dropdown(), ""
+        return _no_change("<div class='alert alert-error'>❌ Personality is required!</div>")
     
-    if name in characters:
-        return f"<div class='alert alert-error'>❌ Character '{name}' already exists!</div>", gr.Dropdown(), ""
+    if name in characters or any(safe_filename(n).lower() == safe_filename(name).lower() for n in characters):
+        return _no_change(f"<div class='alert alert-error'>❌ Character '{esc(name)}' already exists!</div>")
     
     characters[name] = {
         "name": name,
@@ -425,38 +473,42 @@ def create_character(name, personality, backstory, appearance, example_dialogue)
     try:
         save_character_to_file(name)
     except Exception as e:
-        del characters[name]
-        return f"<div class='alert alert-error'>❌ Failed to save: {str(e)}</div>", gr.Dropdown(), ""
+        characters.pop(name, None)
+        chat_histories.pop(name, None)
+        character_memories.pop(name, None)
+        return _no_change(f"<div class='alert alert-error'>❌ Failed to save: {esc(e)}</div>")
     
     char_list = get_character_list()
     
     return (
-        f"<div class='alert alert-success'>✅ Character '{name}' created!</div>",
-        gr.Dropdown(choices=char_list, value=name),
+        f"<div class='alert alert-success'>✅ Character '{esc(name)}' created!</div>",
+        gr.update(choices=char_list, value=name),
+        gr.update(choices=char_list, value=name),
+        gr.update(choices=char_list, value=name),
         ""
     )
 
 def save_character_to_file(name):
-    os.makedirs("characters", exist_ok=True)
+    os.makedirs(CHARACTERS_DIR, exist_ok=True)
     
-    with open(f"characters/{name}.json", 'w', encoding='utf-8') as f:
-        json.dump(characters[name], f, indent=2)
+    with open(char_path(name), 'w', encoding='utf-8') as f:
+        json.dump(characters[name], f, indent=2, ensure_ascii=False)
     
-    with open(f"characters/{name}_history.json", 'w', encoding='utf-8') as f:
-        json.dump(chat_histories.get(name, []), f, indent=2)
+    with open(char_path(name, "_history"), 'w', encoding='utf-8') as f:
+        json.dump(chat_histories.get(name, []), f, indent=2, ensure_ascii=False)
     
     if name in character_memories:
-        with open(f"characters/{name}_memory.json", 'w', encoding='utf-8') as f:
-            json.dump(character_memories[name].to_dict(), f, indent=2)
+        with open(char_path(name, "_memory"), 'w', encoding='utf-8') as f:
+            json.dump(character_memories[name].to_dict(), f, indent=2, ensure_ascii=False)
 
 def load_characters_from_files():
-    if not os.path.exists("characters"):
+    if not os.path.isdir(CHARACTERS_DIR):
         return
     
-    for filename in os.listdir("characters"):
-        if filename.endswith(".json") and "_history" not in filename and "_memory" not in filename:
+    for filename in sorted(os.listdir(CHARACTERS_DIR)):
+        if filename.endswith(".json") and not filename.endswith(("_history.json", "_memory.json")):
             try:
-                with open(f"characters/{filename}", 'r', encoding='utf-8') as f:
+                with open(os.path.join(CHARACTERS_DIR, filename), 'r', encoding='utf-8') as f:
                     char_data = json.load(f)
                     name = char_data["name"]
                     
@@ -465,16 +517,19 @@ def load_characters_from_files():
                     
                     characters[name] = char_data
                     
-                    history_file = f"characters/{name}_history.json"
+                    history_file = char_path(name, "_history")
                     if os.path.exists(history_file):
-                        with open(history_file, 'r') as hf:
-                            chat_histories[name] = json.load(hf)
+                        with open(history_file, 'r', encoding='utf-8') as hf:
+                            chat_histories[name] = [
+                                (pair[0], pair[1]) for pair in json.load(hf)
+                                if isinstance(pair, (list, tuple)) and len(pair) == 2
+                            ]
                     else:
                         chat_histories[name] = []
                     
-                    memory_file = f"characters/{name}_memory.json"
+                    memory_file = char_path(name, "_memory")
                     if os.path.exists(memory_file):
-                        with open(memory_file, 'r') as mf:
+                        with open(memory_file, 'r', encoding='utf-8') as mf:
                             memory_data = json.load(mf)
                             character_memories[name] = MemoryBank.from_dict(name, memory_data)
                     else:
@@ -483,8 +538,9 @@ def load_characters_from_files():
                 print(f"Error loading {filename}: {e}")
 
 def delete_character(name):
+    keep = gr.update()
     if not name or name not in characters:
-        return "<div class='alert alert-error'>❌ Select a character first</div>", gr.Dropdown()
+        return "<div class='alert alert-error'>❌ Select a character first</div>", keep, keep, keep
     
     try:
         del characters[name]
@@ -494,7 +550,7 @@ def delete_character(name):
             del character_memories[name]
         
         for suffix in ["", "_history", "_memory"]:
-            file_path = f"characters/{name}{suffix}.json"
+            file_path = char_path(name, suffix)
             if os.path.exists(file_path):
                 os.remove(file_path)
         
@@ -502,11 +558,13 @@ def delete_character(name):
         new_selection = char_list[0] if char_list else None
         
         return (
-            f"<div class='alert alert-success'>✅ Character '{name}' deleted</div>",
-            gr.Dropdown(choices=char_list, value=new_selection)
+            f"<div class='alert alert-success'>✅ Character '{esc(name)}' deleted</div>",
+            gr.update(choices=char_list, value=new_selection),
+            gr.update(choices=char_list, value=new_selection),
+            gr.update(choices=char_list, value=new_selection)
         )
     except Exception as e:
-        return f"<div class='alert alert-error'>❌ Error: {str(e)}</div>", gr.Dropdown()
+        return f"<div class='alert alert-error'>❌ Error: {esc(e)}</div>", keep, keep, keep
 
 def get_character_list():
     return sorted(characters.keys()) if characters else []
@@ -521,19 +579,22 @@ def get_character_info(name):
     info = f"""<div class='panel-container'>
     <div style='text-align: center; margin-bottom: 20px;'>
         <div class='character-avatar' style='display: inline-flex;'>{avatar}</div>
-        <h2 style='color: var(--accent-primary);'>{char['name']}</h2>
+        <h2 style='color: var(--accent-primary);'>{esc(char['name'])}</h2>
     </div>
     <h3 style='color: var(--accent-secondary);'>✨ Personality</h3>
-    <p>{char['personality']}</p>
+    <p>{esc(char['personality'])}</p>
     """
     
     if char.get('backstory'):
-        info += f"<h3 style='color: var(--accent-secondary);'>📖 Backstory</h3><p>{char['backstory'][:200]}...</p>"
+        backstory = char['backstory']
+        if len(backstory) > 200:
+            backstory = backstory[:200] + "..."
+        info += f"<h3 style='color: var(--accent-secondary);'>📖 Backstory</h3><p>{esc(backstory)}</p>"
     
     if name in character_memories:
         memory = character_memories[name]
         info += f"""
-    <div style='display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-top: 20px;'>
+    <div class='stat-grid'>
         <div class='stat-card'>
             <div class='stat-number'>{len(memory.user_facts)}</div>
             <div class='stat-label'>Facts</div>
@@ -564,23 +625,32 @@ def get_memory_display(character_name):
     
     display = f"""<div class='panel-container'>
     <div style='text-align: center;'><div class='character-avatar' style='display: inline-flex;'>{avatar}</div>
-    <h2 style='color: var(--accent-primary);'>🧠 Memory: {character_name}</h2></div>
+    <h2 style='color: var(--accent-primary);'>🧠 Memory: {esc(character_name)}</h2></div>
     <h3 style='color: var(--accent-secondary);'>📝 Facts About You</h3>"""
     
     if memory.user_facts:
         display += "<ul>"
         for fact in memory.user_facts[-10:]:
-            display += f"<li>{fact['fact']}</li>"
+            display += f"<li>{esc(fact['fact'])}</li>"
         display += "</ul>"
     else:
         display += "<p><em>No facts yet. Chat more!</em></p>"
+    
+    display += "<h3 style='color: var(--accent-secondary);'>💜 Preferences</h3>"
+    if memory.preferences:
+        display += "<ul>"
+        for cat, val in memory.preferences.items():
+            display += f"<li>{esc(cat.capitalize())}: {esc(val)}</li>"
+        display += "</ul>"
+    else:
+        display += "<p><em>No preferences yet.</em></p>"
     
     display += "<h3 style='color: var(--accent-secondary);'>⭐ Important Moments</h3>"
     if memory.important_moments:
         display += "<ul>"
         for moment in memory.important_moments[-5:]:
             tags = ', '.join(moment['tags']) if moment['tags'] else 'general'
-            display += f"<li><span class='memory-tag'>{tags}</span> {moment['moment']}</li>"
+            display += f"<li><span class='memory-tag'>{esc(tags)}</span> {esc(moment['moment'])}</li>"
         display += "</ul>"
     else:
         display += "<p><em>No moments tagged yet.</em></p>"
@@ -603,7 +673,7 @@ def add_manual_memory(character_name, fact_text):
 
 def clear_memories(character_name):
     if not character_name or character_name not in character_memories:
-        return "<div class='alert alert-error'>❌ Select a character</div>", ""
+        return "<div class='alert alert-error'>❌ Select a character</div>", get_memory_display(character_name)
     
     character_memories[character_name] = MemoryBank(character_name)
     save_character_to_file(character_name)
@@ -617,7 +687,7 @@ def tag_moment(character_name, moment_text, tags_text):
     if not moment_text or not moment_text.strip():
         return "<div class='alert alert-warning'>⚠️ Describe the moment</div>", get_memory_display(character_name)
     
-    tags = [t.strip() for t in tags_text.split(',')] if tags_text else []
+    tags = [t.strip() for t in tags_text.split(',') if t.strip()] if tags_text else []
     
     memory = character_memories[character_name]
     memory.add_important_moment(moment_text.strip(), tags)
@@ -643,6 +713,15 @@ Character:
     if char.get('backstory'):
         prompt += f"\n- Backstory: {char['backstory']}"
     
+    if char.get('appearance'):
+        prompt += f"\n- Appearance: {char['appearance']}"
+    
+    if char.get('example_dialogue'):
+        prompt += f"\n\nExample of how {char['name']} talks:\n{char['example_dialogue']}"
+    
+    prompt += (f"\n\nStay in character. Reply only as {char['name']} with a single response; "
+               "do not write the user's lines.")
+    
     if memory:
         memory_context = memory.get_context_string()
         if memory_context.strip():
@@ -658,25 +737,50 @@ Character:
     
     return prompt
 
+def pairs_to_messages(pairs):
+    """Convert stored (user, ai) pairs into the Chatbot 'messages' format."""
+    messages = []
+    for user_msg, ai_msg in pairs:
+        messages.append({"role": "user", "content": user_msg})
+        messages.append({"role": "assistant", "content": ai_msg})
+    return messages
+
+def _with_exchange(history, user_message, reply):
+    return list(history or []) + [
+        {"role": "user", "content": user_message},
+        {"role": "assistant", "content": reply},
+    ]
+
 def chat_with_character(character_name, user_message, history, model, temperature, max_tokens, auto_memory):
     global active_llm
     
-    if not active_llm:
-        return history + [(user_message, "❌ No AI backend detected. Check Setup tab.")], ""
-    
-    if not character_name or character_name not in characters:
-        return history + [(user_message, "❌ Please select a character first.")], ""
+    history = list(history or [])
     
     if not user_message or not user_message.strip():
         return history, ""
     
     user_message = user_message.strip()
     
+    if not active_llm:
+        return _with_exchange(history, user_message, "❌ No AI backend detected. Check Setup tab."), user_message
+    
+    if not character_name or character_name not in characters:
+        return _with_exchange(history, user_message, "❌ Please select a character first."), user_message
+    
+    if not model or model == "No models":
+        return _with_exchange(history, user_message, "❌ No model selected. Pull one with Ollama and click Refresh in the Setup tab."), user_message
+    
     prompt = build_prompt(character_name, user_message)
+    char_display_name = characters[character_name]['name']
     
     try:
         client = LocalLLMClient(active_llm)
-        ai_response = client.generate(prompt, model, temperature, max_tokens).strip()
+        ai_response = client.generate(
+            prompt, model, temperature, max_tokens,
+            stop=["\nUser:", f"\n{char_display_name}:"]
+        ).strip()
+        if not ai_response:
+            ai_response = "…"
         
         if character_name not in chat_histories:
             chat_histories[character_name] = []
@@ -691,10 +795,10 @@ def chat_with_character(character_name, user_message, history, model, temperatur
         
         save_character_to_file(character_name)
         
-        return history + [(user_message, ai_response)], ""
+        return _with_exchange(history, user_message, ai_response), ""
         
     except Exception as e:
-        return history + [(user_message, f"❌ {str(e)}")], ""
+        return _with_exchange(history, user_message, f"❌ {str(e)}"), user_message
 
 def clear_chat(character_name):
     if character_name and character_name in chat_histories:
@@ -704,7 +808,7 @@ def clear_chat(character_name):
 
 def load_chat_history(character_name):
     if character_name and character_name in chat_histories:
-        return chat_histories[character_name]
+        return pairs_to_messages(chat_histories[character_name])
     return []
 
 # ============ BACKEND MANAGEMENT ============
@@ -722,10 +826,11 @@ def check_backends():
             if key == 'ollama':
                 models = BackendDetector.get_ollama_models()
                 if models:
-                    status += f"<li><strong>{name}</strong>: {len(models)} models</li>"
-                    if not active_llm:
-                        active_llm = key
-                        available_models = models
+                    status += f"<li><strong>{esc(name)}</strong>: {len(models)} models</li>"
+                    active_llm = key
+                    available_models = models
+                else:
+                    status += f"<li><strong>{esc(name)}</strong>: running, but no models installed. Run <code>ollama pull llama3.2</code></li>"
         status += "</ul>"
     else:
         status += "<h3 style='color: var(--error);'>❌ No LLM Detected</h3>"
@@ -747,24 +852,44 @@ def refresh_models():
                     active_llm = key
                     available_models = models
                     return (
-                        gr.Dropdown(choices=models, value=models[0]),
-                        gr.Dropdown(choices=models, value=models[0]),
+                        gr.update(choices=models, value=models[0]),
+                        gr.update(choices=models, value=models[0]),
                         f"<div class='alert alert-success'>✅ Found {len(models)} models</div>"
                     )
     
     return (
-        gr.Dropdown(choices=["No models"], value="No models"),
-        gr.Dropdown(choices=["No models"], value="No models"),
+        gr.update(choices=["No models"], value="No models"),
+        gr.update(choices=["No models"], value="No models"),
         "<div class='alert alert-error'>❌ No backends detected</div>"
     )
 
 # ============ INITIALIZATION ============
 
+def detect_startup_backend():
+    """Detect the LLM backend before the UI is built so dropdowns are populated."""
+    global active_llm, available_models
+    for key, _ in BackendDetector.detect_llm_backends():
+        if key == 'ollama':
+            models = BackendDetector.get_ollama_models()
+            if models:
+                available_models = models
+                active_llm = key
+                return True
+    return False
+
 load_characters_from_files()
+detect_startup_backend()
+
+# Gradio 6 moved css/theme from Blocks() to launch(); support both.
+# The CSS is designed for dark mode, so force Gradio's dark theme on load.
+FORCE_DARK_JS = "() => { document.body.classList.add('dark'); document.documentElement.classList.add('dark'); }"
+_GRADIO_STYLE = {"css": CUSTOM_CSS, "theme": gr.themes.Base(), "js": FORCE_DARK_JS}
+_BLOCKS_TAKES_CSS = "css" in inspect.signature(gr.Blocks.__init__).parameters and int(gr.__version__.split(".")[0]) < 6
+_CHATBOT_KWARGS = {"type": "messages"} if "type" in inspect.signature(gr.Chatbot.__init__).parameters else {}
 
 # ============ UI CONSTRUCTION ============
 
-with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme=gr.themes.Base()) as app:
+with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _BLOCKS_TAKES_CSS else {})) as app:
     
     gr.HTML(f"""
     <div class="header-container">
@@ -828,9 +953,9 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                 with gr.Column(scale=3):
                     chatbot = gr.Chatbot(
                         label="Conversation",
-                        value=[],
+                        value=load_chat_history(get_character_list()[0] if get_character_list() else None),
                         height=650,
-                        type="tuples"
+                        **_CHATBOT_KWARGS
                     )
                     
                     with gr.Row():
@@ -848,17 +973,12 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                 outputs=[character_info_display, chatbot]
             )
             
-            msg_input.submit(
-                chat_with_character,
-                [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
-                [chatbot, msg_input]
-            )
-            
-            send_btn.click(
-                chat_with_character,
-                [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
-                [chatbot, msg_input]
-            )
+            for trigger in (msg_input.submit, send_btn.click):
+                trigger(
+                    chat_with_character,
+                    [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
+                    [chatbot, msg_input]
+                ).then(get_character_info, [character_select], [character_info_display])
             
             clear_btn.click(
                 lambda name: clear_chat(name),
@@ -866,7 +986,7 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                 [chatbot]
             )
         
-        with gr.Tab("🧠 Memory Bank"):
+        with gr.Tab("🧠 Memory Bank") as memory_tab:
             gr.HTML("""
             <div class='panel-container'>
                 <h2 style='color: var(--accent-primary);'>Character Memory Management</h2>
@@ -919,6 +1039,9 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                     memory_display = gr.HTML(
                         get_memory_display(get_character_list()[0] if get_character_list() else None)
                     )
+            
+            # Refresh on open so facts learned while chatting show up
+            memory_tab.select(get_memory_display, [memory_character_select], [memory_display])
             
             memory_character_select.change(
                 fn=get_memory_display,
@@ -978,13 +1101,8 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                 create_btn = gr.Button("✨ Create Character", variant="primary", size="lg")
                 create_output = gr.HTML()
             
-            create_btn.click(
-                create_character,
-                [char_name, char_personality, char_backstory, char_appearance, char_example],
-                [create_output, character_select, char_name]
-            )
         
-        with gr.Tab("📋 Manage Characters"):
+        with gr.Tab("📋 Manage Characters") as manage_tab:
             gr.HTML("""
             <div class='panel-container'>
                 <h2 style='color: var(--accent-primary);'>📋 Manage Your Characters</h2>
@@ -1008,6 +1126,8 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                 delete_btn = gr.Button("❌ Delete This Character", variant="stop", size="lg")
                 delete_output = gr.HTML()
             
+            manage_tab.select(get_character_info, [manage_character_select], [manage_character_info])
+            
             manage_character_select.change(
                 fn=get_character_info,
                 inputs=[manage_character_select],
@@ -1017,7 +1137,14 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
             delete_btn.click(
                 delete_character,
                 [manage_character_select],
-                [delete_output, character_select]
+                [delete_output, character_select, memory_character_select, manage_character_select]
+            )
+            
+            # Wired here because it updates dropdowns from every tab
+            create_btn.click(
+                create_character,
+                [char_name, char_personality, char_backstory, char_appearance, char_example],
+                [create_output, character_select, memory_character_select, manage_character_select, char_name]
             )
         
         with gr.Tab("⚙️ Setup"):
@@ -1073,7 +1200,9 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
             </div>
             """)
             
-            check_btn.click(check_backends, None, status_display)
+            check_btn.click(check_backends, None, status_display).then(
+                refresh_models, None, [model_select, model_dropdown_global, refresh_status]
+            )
             
             refresh_models_btn.click(
                 refresh_models,
@@ -1089,17 +1218,10 @@ if __name__ == "__main__":
     print("🧠 Memory System: ACTIVE")
     print("🔒 Security: Localhost only")
     
-    llm = BackendDetector.detect_llm_backends()
-    if llm:
-        for key, _ in llm:
-            if key == 'ollama':
-                models = BackendDetector.get_ollama_models()
-                if models:
-                    available_models = models
-                    active_llm = key
-                    print(f"✅ Models: {', '.join(models[:3])}")
+    if active_llm:
+        print(f"✅ Models: {', '.join(available_models[:3])}")
     else:
-        print("⚠️  No LLM detected")
+        print("⚠️  No LLM detected (start Ollama, then use the Setup tab)")
     
     print("\n🌐 Starting web interface...")
     print("=" * 70)
@@ -1107,5 +1229,6 @@ if __name__ == "__main__":
     app.launch(
         server_name="127.0.0.1",
         server_port=7861,
-        share=False
+        share=False,
+        **({} if _BLOCKS_TAKES_CSS else _GRADIO_STYLE)
     )

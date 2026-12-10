@@ -66,7 +66,7 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 1. **Install dependencies:**
    
    ```bash
-   pip install gradio requests pillow
+   pip install gradio requests
    ```
 1. **Install and configure Ollama** (recommended):
    
@@ -80,7 +80,7 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 1. **Run ELIZA:**
    
    ```bash
-   python Eliza_v0.4.1.py
+   python eliza_v0.4.7alpha.py
    ```
 1. **Open in browser:**
 - On PC: http://localhost:7861
