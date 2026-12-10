@@ -8,6 +8,13 @@ CHANGELOG v0.6:
 - NEW: Character avatars with emojis
 - NEW: Works fully offline after setup (system fonts, no Gradio analytics)
 - NEW: Replies stream in word by word, with a Stop button
+- NEW: Character.ai-style roleplay: characters stay in character, write
+  actions in *asterisks* (shown in soft italics), and support (OOC: ...)
+- Improved: Characters remember far more of the chat (as much as fits in
+  the model's context, instead of only the last 5 exchanges)
+- Improved: Uses Ollama's chat API with proper turns, so chat models stay
+  in character instead of acting like assistants
+- Improved: {{char}} and {{user}} placeholders in character fields
 - NEW: "Are you sure?" prompts before deleting characters, chats, or memories
 - Improved: Dark theme with neon accents
 - Improved: Professional message bubbles
@@ -46,6 +53,14 @@ LLM_BACKENDS = {
     'lm_studio': {'url': 'http://localhost:1234', 'name': 'LM Studio'},
     'text_gen_webui': {'url': 'http://localhost:5000', 'name': 'Text Generation WebUI'}
 }
+
+# How much of the conversation the character can "see" at once, in tokens
+# (1 token ≈ ¾ of a word). Bigger = longer memory of the chat, but uses more
+# RAM/VRAM. 8192 suits most 3B-8B models; raise it if you have memory to spare.
+MAX_CONTEXT_TOKENS = 8192
+
+# Chats kept on disk per character (the model sees as many as fit above)
+MAX_SAVED_EXCHANGES = 1000
 
 # Global state
 characters = {}
@@ -164,13 +179,22 @@ button.primary:hover {
     box-shadow: 0 8px 25px rgba(139, 92, 246, 0.6) !important;
 }
 
-textarea, input {
+textarea, input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
     background: var(--bg-tertiary) !important;
     border: 1px solid var(--border-color) !important;
     border-radius: 12px !important;
     color: var(--text-primary) !important;
     padding: 12px !important;
     transition: all 0.3s ease !important;
+}
+
+input[type="checkbox"] {
+    accent-color: var(--accent-primary);
+}
+
+input[type="checkbox"]:checked {
+    background-color: var(--accent-primary) !important;
+    border-color: var(--accent-primary) !important;
 }
 
 textarea:focus, input:focus {
@@ -189,6 +213,11 @@ textarea:focus, input:focus {
     font-size: 32px !important;
     margin-right: 15px !important;
     box-shadow: 0 4px 15px var(--accent-glow) !important;
+}
+
+/* Roleplay actions (*smiles*) shown in a softer colour, like Character.ai */
+.message em, .message-content em, [data-testid="bot"] em, [data-testid="user"] em {
+    color: var(--text-secondary) !important;
 }
 
 .memory-tag {
@@ -334,19 +363,24 @@ class LocalLLMClient:
         self.backend = backend_key
         self.url = LLM_BACKENDS[backend_key]['url']
     
-    def generate_stream(self, prompt, model, temperature=0.8, max_tokens=200, stop=None):
-        """Yield the reply piece by piece as Ollama writes it."""
+    def generate_stream(self, messages, model, temperature=0.8, max_tokens=200, stop=None, num_ctx=None):
+        """Yield the reply piece by piece as Ollama writes it.
+        
+        `messages` is a chat: [{"role": "system"|"user"|"assistant", "content": ...}, ...]
+        """
         if self.backend != 'ollama':
             raise Exception(f"Backend '{self.backend}' is not supported yet")
         options = {"temperature": float(temperature), "num_predict": int(max_tokens)}
+        if num_ctx:
+            options["num_ctx"] = int(num_ctx)
         if stop:
             options["stop"] = stop
         try:
             response = requests.post(
-                f"{self.url}/api/generate",
+                f"{self.url}/api/chat",
                 json={
                     "model": model,
-                    "prompt": prompt,
+                    "messages": messages,
                     "stream": True,
                     "options": options
                 },
@@ -379,8 +413,9 @@ class LocalLLMClient:
                         continue
                     if "error" in data:
                         raise Exception(self._error_message(data["error"], 200, model))
-                    if data.get("response"):
-                        yield data["response"]
+                    piece = (data.get("message") or {}).get("content")
+                    if piece:
+                        yield piece
                     if data.get("done"):
                         return
             except requests.exceptions.ConnectionError as e:
@@ -391,9 +426,28 @@ class LocalLLMClient:
             except requests.RequestException as e:
                 raise Exception(f"Lost the connection to Ollama: {e}")
     
-    def generate(self, prompt, model, temperature=0.8, max_tokens=200, stop=None):
+    def generate(self, messages, model, temperature=0.8, max_tokens=200, stop=None, num_ctx=None):
         """Return the whole reply at once."""
-        return "".join(self.generate_stream(prompt, model, temperature, max_tokens, stop))
+        return "".join(self.generate_stream(messages, model, temperature, max_tokens, stop, num_ctx))
+    
+    _context_cache = {}
+    
+    def context_length(self, model):
+        """How many tokens the model was trained to handle (asks Ollama once per model)."""
+        if model not in self._context_cache:
+            length = None
+            try:
+                r = requests.post(f"{self.url}/api/show", json={"model": model}, timeout=5)
+                if r.status_code == 200:
+                    info = r.json().get("model_info") or {}
+                    for key, value in info.items():
+                        if key.endswith(".context_length") and isinstance(value, int):
+                            length = value
+                            break
+            except (requests.RequestException, ValueError):
+                pass
+            self._context_cache[model] = length
+        return self._context_cache[model]
     
     def _timeout_message(self):
         return (f"Ollama didn't answer within {self.TIMEOUT} seconds. "
@@ -744,11 +798,11 @@ def get_character_info(name):
         <h2 style='color: var(--accent-primary);'>{esc(char['name'])}</h2>
     </div>
     <h3 style='color: var(--accent-secondary);'>✨ Personality</h3>
-    <p>{esc(char['personality'])}</p>
+    <p>{esc(fill_placeholders(char['personality'], char['name']))}</p>
     """
     
     if char.get('backstory'):
-        backstory = char['backstory']
+        backstory = fill_placeholders(char['backstory'], char['name'])
         if len(backstory) > 200:
             backstory = backstory[:200] + "..."
         info += f"<h3 style='color: var(--accent-secondary);'>📖 Backstory</h3><p>{esc(backstory)}</p>"
@@ -861,45 +915,83 @@ def tag_moment(character_name, moment_text, tags_text):
 
 # ============ CHAT FUNCTIONS ============
 
-def build_prompt(character_name, user_message):
-    if character_name not in characters:
-        return None
-    
+def estimate_tokens(text):
+    """Rough token count (about 4 characters per token for English)."""
+    return len(text) // 4 + 4
+
+def fill_placeholders(text, char_name, user_name="User"):
+    """Support {{char}} / {{user}} placeholders used by shared character cards."""
+    for tag, value in (("{{char}}", char_name), ("<BOT>", char_name), ("{{user}}", user_name), ("<USER>", user_name)):
+        text = re.sub(re.escape(tag), value, text, flags=re.IGNORECASE)
+    return text
+
+def build_system_prompt(character_name):
+    """The character sheet and roleplay rules the model reads before the chat."""
     char = characters[character_name]
+    name = char['name']
     memory = character_memories.get(character_name)
     
-    prompt = f"""You are roleplaying as {char['name']}.
+    prompt = f"""You are {name}. You are in an ongoing, immersive roleplay chat with the user, and you write only {name}'s side of it.
 
-Character:
-- Name: {char['name']}
-- Personality: {char['personality']}"""
-    
-    if char.get('backstory'):
-        prompt += f"\n- Backstory: {char['backstory']}"
+How to write:
+- Stay in character as {name} at all times. Speak and act the way {name} would, with their own opinions, feelings, moods and quirks. Don't act like a helpful AI assistant.
+- Write {name}'s dialogue as plain text, and put actions, expressions and descriptions in *asterisks*, for example: *smiles and leans back* That's a good question.
+- Never write the user's dialogue, actions, thoughts or feelings. Stop when it is the user's turn.
+- Keep the story moving: react to what the user says and does, and bring in your own ideas, questions and actions.
+- Vary your replies; don't repeat earlier lines or phrases. Usually one to three short paragraphs.
+- If the user writes out of character, for example (OOC: ...) or ((...)), step out of character briefly to answer, then carry on.
+
+## {name}
+Personality: {char['personality']}"""
     
     if char.get('appearance'):
-        prompt += f"\n- Appearance: {char['appearance']}"
+        prompt += f"\nAppearance: {char['appearance']}"
+    if char.get('backstory'):
+        prompt += f"\nBackstory: {char['backstory']}"
     
     if char.get('example_dialogue'):
-        prompt += f"\n\nExample of how {char['name']} talks:\n{char['example_dialogue']}"
-    
-    prompt += (f"\n\nStay in character. Reply only as {char['name']} with a single response; "
-               "do not write the user's lines.")
+        prompt += (f"\n\n## Example of how {name} talks\n"
+                   f"(Shows {name}'s voice and style only. It is not part of this conversation.)\n"
+                   f"{char['example_dialogue']}")
     
     if memory:
-        memory_context = memory.get_context_string()
-        if memory_context.strip():
-            prompt += f"\n{memory_context}"
+        memory_context = memory.get_context_string().strip()
+        if memory_context:
+            prompt += f"\n\n## What {name} remembers\n{memory_context}"
     
-    history = chat_histories.get(character_name, [])
-    if history:
-        prompt += f"\n\nRecent conversation:\n"
-        for user_msg, ai_msg in history[-5:]:
-            prompt += f"User: {user_msg}\n{char['name']}: {ai_msg}\n"
+    return fill_placeholders(prompt, name)
+
+def build_messages(character_name, user_message, max_reply_tokens=200, context_tokens=MAX_CONTEXT_TOKENS):
+    """Build the chat for the model: the character sheet, then as much of the
+    conversation as fits in the context window (newest messages first)."""
+    system = build_system_prompt(character_name)
     
-    prompt += f"\n\nUser: {user_message}\n{char['name']}:"
+    budget = context_tokens - int(max_reply_tokens) - estimate_tokens(system) - estimate_tokens(user_message) - 64
     
-    return prompt
+    earlier = []
+    for user_msg, ai_msg in reversed(chat_histories.get(character_name, [])):
+        cost = estimate_tokens(user_msg) + estimate_tokens(ai_msg)
+        if cost > budget:
+            break
+        budget -= cost
+        earlier[:0] = [
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": ai_msg},
+        ]
+    
+    return ([{"role": "system", "content": system}]
+            + earlier
+            + [{"role": "user", "content": user_message}])
+
+def clean_reply(reply, char_name):
+    """Remove a leading "Name:" some models add, and stray whitespace."""
+    reply = reply.strip()
+    name = re.escape(char_name)
+    # "Mia:", "**Mia:**" or "**Mia**:"
+    prefix = re.match(rf"^(?:\*\*\s*{name}\s*:\s*\*\*|\*\*\s*{name}\s*\*\*\s*:|{name}\s*:)\s*", reply, re.IGNORECASE)
+    if prefix:
+        reply = reply[prefix.end():]
+    return reply.strip()
 
 def pairs_to_messages(pairs):
     """Convert stored (user, ai) pairs into the Chatbot 'messages' format."""
@@ -951,7 +1043,6 @@ def chat_with_character(character_name, user_message, history, model, temperatur
             "❌ Ollama is running but has no models. Run `ollama pull llama3.2`, then send again."), user_message, model_update
         return
     
-    prompt = build_prompt(character_name, user_message)
     char_display_name = characters[character_name]['name']
     
     # Show the user's message straight away, with a typing indicator
@@ -962,28 +1053,32 @@ def chat_with_character(character_name, user_message, history, model, temperatur
     _replying.add(character_name)
     try:
         client = LocalLLMClient(active_llm)
+        # Use the full MAX_CONTEXT_TOKENS unless the model was built for less
+        context = min(MAX_CONTEXT_TOKENS, client.context_length(model) or MAX_CONTEXT_TOKENS)
+        messages = build_messages(character_name, user_message, max_tokens, context)
         for piece in client.generate_stream(
-            prompt, model, temperature, max_tokens,
-            stop=["\nUser:", f"\n{char_display_name}:"]
+            messages, model, temperature, max_tokens,
+            stop=["\nUser:"],
+            num_ctx=context
         ):
             reply += piece
-            yield _with_exchange(history, user_message, reply.lstrip() or "…"), "", gr.update()
+            yield _with_exchange(history, user_message, clean_reply(reply, char_display_name) or "…"), "", gr.update()
         
-        reply = reply.strip() or "…"
+        reply = clean_reply(reply, char_display_name) or "…"
         _save_exchange(character_name, user_message, reply, auto_memory)
         saved = True
         yield _with_exchange(history, user_message, reply), "", gr.update()
     
     except Exception as e:
         saved = True  # nothing to save; put the message back so it can be resent
-        partial = reply.strip()
+        partial = clean_reply(reply, char_display_name)
         error_text = f"{partial}\n\n❌ {e}" if partial else f"❌ {e}"
         yield _with_exchange(history, user_message, error_text), user_message, gr.update()
     
     finally:
         # Reached without saving when the user presses Stop mid-reply
         if not saved and reply.strip():
-            _save_exchange(character_name, user_message, reply.strip(), auto_memory)
+            _save_exchange(character_name, user_message, clean_reply(reply, char_display_name), auto_memory)
         _replying.discard(character_name)
 
 # Characters whose reply is being written right now
@@ -1004,8 +1099,8 @@ def _save_exchange(character_name, user_message, reply, auto_memory):
     if auto_memory:
         extract_memories_from_conversation(character_name, user_message, reply)
     
-    if len(chat_histories[character_name]) > 100:
-        chat_histories[character_name] = chat_histories[character_name][-100:]
+    if len(chat_histories[character_name]) > MAX_SAVED_EXCHANGES:
+        chat_histories[character_name] = chat_histories[character_name][-MAX_SAVED_EXCHANGES:]
     
     save_character_to_file(character_name)
 

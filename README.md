@@ -32,6 +32,8 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 
 - **Character Creation** - Design unique AI characters with a personality, backstory, appearance, and example dialogue
 - **Natural Conversations** - Chat with your characters using local LLM models through [Ollama](https://ollama.ai), with replies that appear word by word
+- **Character.ai-style Roleplay** 🎭 - Characters stay in character, write actions in *asterisks*, and keep the story moving
+- **Long Conversations** - Characters see as much of the chat as your model can hold, not just the last few messages
 - **Memory System** 🧠 - Characters learn your name, job, where you're from, and what you like as you chat
 - **Memory Bank** - See what each character remembers, add facts by hand, tag important moments, or wipe their memory
 - **Multiple Characters** - Switch between characters from a dropdown; each keeps its own chat history and memories
@@ -166,6 +168,12 @@ Sarah: Right?! Sometimes I think half of programming is just
 remembering to read what the computer is literally telling you.
 ```
 
+**Roleplay tips:**
+
+- Write your own actions in *asterisks*, like the character does: `*sits down at the bar* Long day.`
+- Step out of the story with `(OOC: ...)`, for example `(OOC: can you make the scene more tense?)`. The character answers briefly, then carries on
+- You can write `{{char}}` and `{{user}}` in any character field; they're replaced with the character's name and “User”. Character cards from other apps often use these
+
 -----
 
 ## ⚙️ Configuration
@@ -205,6 +213,12 @@ Then open `http://your-pc-ip:7861` on the other device. ⚠️ There is no passw
 ```bash
 ollama pull mistral
 ```
+
+### Conversation Length (Context)
+
+Characters see as much of the conversation as fits in the model's *context window*. ELIZA uses up to **8192 tokens** (roughly 6,000 words, often 50+ back-and-forth messages), or less if the model was built for less. Older messages that don't fit are left out, but are still saved and shown in the chat.
+
+If you have RAM/VRAM to spare, raise `MAX_CONTEXT_TOKENS` near the top of `eliza_v0.6.py` (e.g. `16384`) for longer memory. Lower it (e.g. `4096`) if replies are slow or Ollama runs out of memory.
 
 ### Performance Tips
 
@@ -311,11 +325,11 @@ This software is a tool/platform. All AI models and generated content are provid
 - Check Task Manager - make sure Ollama is using GPU
 - The first message after starting Ollama is slowest, because the model has to load
 
-### Character keeps saying “How can I help?”
+### Character keeps saying “How can I help?” or acts like an assistant
 
-**Solutions:**
+ELIZA 0.6 tells the model to stay in character and sends the chat as proper back-and-forth turns, which fixes this for most models. If it still happens:
 
-- Use larger model (mistral 7B or llama3.1:8b)
+- Use a larger model (mistral 7B or llama3.1:8b)
 - Add detailed example dialogue showing natural conversation
 - Increase creativity slider to 1.0+
 - Avoid assistant-like personality descriptions
@@ -342,9 +356,16 @@ This software is a tool/platform. All AI models and generated content are provid
 - [x] Confirmation before deleting characters, chats, or memories
 - [x] Smarter auto-learn (likes, dislikes, age; fewer junk memories)
 - [x] Streaming replies (word by word) with a Stop button
+- [x] Character.ai-style roleplay prompt, with actions in *asterisks*
+- [x] Long conversation memory (fills the model's context window)
 
 ### Next (Planned)
 
+- [ ] Character greeting / first message
+- [ ] Regenerate (swipe) replies
+- [ ] Edit or delete individual messages
+- [ ] Your persona (your name and description)
+- [ ] Scenario field
 - [ ] Edit existing characters in the app
 - [ ] LM Studio and Text Generation WebUI support
 - [ ] Image generation integration (ComfyUI/A1111)
