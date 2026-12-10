@@ -1,6 +1,6 @@
 # 🎭 ELIZA - AI Character Sandbox
 
-**Version 0.4.1** - A self-hosted AI character creation and roleplay chat system
+**Version 0.4.7 alpha** - A self-hosted AI character creation and roleplay chat system
 
 Named in honor of [ELIZA (1966)](https://en.wikipedia.org/wiki/ELIZA), the first chatbot, and the psychological phenomenon known as the “ELIZA effect” - where people attribute human-like feelings to computer programs.
 
@@ -28,14 +28,16 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 
 -----
 
-- **Character Creation** - Design unique AI characters with personalities, backstories, and conversation styles
-- **Natural Conversations** - Chat with your characters using local LLM models
-- **Character Management** - Edit, update, and delete characters as needed
-- **Multiple Characters** - Switch between different characters with dedicated chat tabs
-- **Self-Hosted** - 100% private, runs entirely on your local machine
-- **Multi-Backend Support** - Works with Ollama, LM Studio, or Text Generation WebUI
-- **Network Access** - Use from any device on your local network (PC, phone, tablet)
-- **Persistent Storage** - All characters and conversations saved locally
+## ✨ Features
+
+- **Character Creation** - Design unique AI characters with a personality, backstory, appearance, and example dialogue
+- **Natural Conversations** - Chat with your characters using local LLM models through [Ollama](https://ollama.ai)
+- **Memory System** 🧠 - Characters learn your name, job, where you're from, and what you like as you chat
+- **Memory Bank** - See what each character remembers, add facts by hand, tag important moments, or wipe their memory
+- **Multiple Characters** - Switch between characters from a dropdown; each keeps its own chat history and memories
+- **Character Management** - Delete characters you no longer want
+- **Self-Hosted** - 100% private, runs entirely on your local machine (localhost only by default)
+- **Persistent Storage** - Characters, conversations, and memories are saved locally and reloaded on restart
 
 -----
 
@@ -50,10 +52,10 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 ### Prerequisites
 
 - **Python 3.10+** ([Download](https://www.python.org/downloads/))
-- **Local LLM Backend** - One of:
-  - [Ollama](https://ollama.ai) (Recommended - easiest)
-  - [LM Studio](https://lmstudio.ai)
-  - [Text Generation WebUI](https://github.com/oobabooga/text-generation-webui)
+- **[Ollama](https://ollama.ai)** - runs the AI models locally
+  - LM Studio and Text Generation WebUI support is planned but not working yet
+
+ELIZA works with current Gradio releases (Gradio 5 and 6).
 
 ### Installation
 
@@ -82,9 +84,9 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
    ```bash
    python eliza_v0.4.7alpha.py
    ```
-1. **Open in browser:**
-- On PC: http://localhost:7861
-- On phone: http://your-pc-ip:7861
+1. **Open in browser:** http://localhost:7861
+   
+   To use ELIZA from your phone or another device, see [Accessing from Other Devices](#accessing-from-other-devices).
 
 -----
 
@@ -92,33 +94,44 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 
 ### Creating Your First Character
 
-1. **Go to “➕ New Character” tab**
+1. **Go to the “➕ Create Character” tab**
 1. **Fill in character details:**
 - **Name:** Character’s name (e.g., “Sarah Chen”)
-- **Personality:** Detailed traits and behaviors
-- **Backstory:** Background and history
+- **Personality:** Detailed traits and behaviors (required)
+- **Backstory:** Background and history (optional)
 - **Appearance:** Physical description (optional)
-- **Example Dialogue:** Sample conversation showing their style
-1. **Click “✨ Create Character”**
-1. **Refresh the page** - your character appears as a new tab!
+- **Example Dialogue:** Sample conversation showing their style (optional)
+1. **Click “✨ Create Character”** - the character is selected and ready to chat right away, no refresh needed
 
 ### Chatting with Characters
 
-1. **Click the character’s tab** (e.g., “👤 Sarah”)
-1. **Select AI model** from dropdown
+1. **Go to the “💬 Chat” tab**
+1. **Pick a character** from the “Select Character” dropdown
+1. **Select an AI model** from the Model dropdown
 1. **Adjust settings:**
-- **Creativity:** Higher = more creative responses
-- **Length:** Max response length
-1. **Type message and hit Enter** or click “Send”
+- **🔥 Creativity:** Higher = more creative responses
+- **📏 Length:** Max response length
+- **Auto-learn from conversation:** Lets the character remember facts about you
+1. **Type a message and hit Enter** or click “Send ➤”
+1. **🗑️ Clear Chat** wipes the conversation history (memories are kept)
 
-### Editing Characters
+### Memory Bank
 
-1. **Go to “📋 Manage” tab**
-1. **Select character** from dropdown
-1. **Click “📖 Load Character”**
-1. **Edit any fields**
-1. **Click “💾 Save Changes”**
-1. **Refresh page** to see updates in character tab
+The “🧠 Memory Bank” tab shows what a character remembers about you: facts, preferences, and important moments. These are included in the prompt every time you chat.
+
+- **➕ Add Fact** - Teach the character something directly (e.g., “User is a software engineer”)
+- **⭐ Tag Moment** - Save an important moment with tags (e.g., “personal, dreams”)
+- **🗑️ Clear Memories** - Make the character forget everything it learned about you
+
+With auto-learn on, characters pick up things like “my name is…”, “I’m a…”, “I work as…”, “I’m from…”, and “I love…” from your messages.
+
+### Deleting Characters
+
+1. **Go to the “📋 Manage Characters” tab**
+1. **Select a character** from the dropdown
+1. **Click “❌ Delete This Character”** - this also deletes its chat history and memories
+
+Editing existing characters isn't supported yet. For now you can edit the character's `.json` file in the `characters/` folder and restart ELIZA.
 
 ### Tips for Better Characters
 
@@ -150,20 +163,24 @@ remembering to read what the computer is literally telling you.
 
 ### Accessing from Other Devices
 
-**Default:** ELIZA is accessible from any device on your local network.
+**Default:** ELIZA only accepts connections from your own computer (`127.0.0.1`).
 
-**To restrict to PC only:**
-Edit `Eliza_v0.4.1.py`, find:
+**To use it from your phone or other devices on your network:**
+Edit `eliza_v0.4.7alpha.py`, near the bottom find:
 
 ```python
-server_name="0.0.0.0",
+server_name="127.0.0.1",
 ```
 
 Change to:
 
 ```python
-server_name="127.0.0.1",
+server_name="0.0.0.0",
 ```
+
+Then open `http://your-pc-ip:7861` on the other device. ⚠️ There is no password, so anyone on your network can open it and read your chats. Only do this on a network you trust.
+
+**To change the port:** edit `server_port=7861` in the same place.
 
 ### Recommended AI Models
 
@@ -192,13 +209,18 @@ ollama pull mistral
 ## 🗂️ File Structure
 
 ```
-eliza/
-├── Eliza_v0.3.py           # Main application
-├── characters/             # Character data (auto-created)
-│   ├── CharacterName.json        # Character definition
-│   └── CharacterName_history.json # Chat history
+Eliza/
+├── eliza_v0.4.7alpha.py         # Main application
+├── eliza-ollama-chat.tsx        # Experimental React chat interface (separate prototype)
+├── characters/                  # Character data (auto-created next to where you run ELIZA)
+│   ├── CharacterName.json         # Character definition
+│   ├── CharacterName_history.json # Chat history
+│   └── CharacterName_memory.json  # What the character remembers about you
+├── LICENSE
 └── README.md
 ```
+
+Characters with special symbols in their name (like `/` or `?`) are saved with those symbols replaced by `_` in the file name.
 
 -----
 
@@ -215,16 +237,22 @@ eliza/
 ### What ELIZA Does NOT Do:
 
 ❌ No cloud storage  
-❌ No external API calls (except to your local LLM)  
-❌ No analytics  
-❌ No data collection
+❌ Your chats are never sent anywhere except your local LLM  
+❌ No data collection by ELIZA
+
+**Good to know:** two small things outside ELIZA's own code reach the internet. The UI font (Poppins) is loaded from Google Fonts, and Gradio sends anonymous usage statistics by default. Neither includes your chats. To turn off Gradio's statistics, start ELIZA like this:
+
+```bash
+GRADIO_ANALYTICS_ENABLED=False python eliza_v0.4.7alpha.py
+```
+
+On Windows (PowerShell): `$env:GRADIO_ANALYTICS_ENABLED="False"; python eliza_v0.4.7alpha.py`
 
 ### Network Security:
 
-- By default, accessible on local network only
-- Not exposed to internet unless you port-forward
-- Close the app when not in use to close ports
-- Use `server_name="127.0.0.1"` for PC-only access
+- By default, only reachable from your own computer (`127.0.0.1`)
+- Not exposed to the internet unless you change `server_name` and port-forward
+- Close the app when not in use
 
 -----
 
@@ -251,11 +279,15 @@ This software is a tool/platform. All AI models and generated content are provid
 
 ### “No LLM backend detected”
 
-**Solution:** Install and start Ollama, then click “🔄 Refresh & Update All Dropdowns” in Setup tab.
+**Solution:** Install and start Ollama, then go to the “⚙️ Setup” tab and click “🔍 Check AI Backends”.
 
-### Character not appearing after creation
+### “No model selected”
 
-**Solution:** Refresh the browser page (F5) to see the new character tab.
+**Solution:** Ollama is running but has no models. Run `ollama pull llama3.2`, then click “🔄 Refresh” in the Setup tab.
+
+### Crash on startup: `unexpected keyword argument 'type'`
+
+**Solution:** You're running an older copy of ELIZA with a newer Gradio. Download the latest `eliza_v0.4.7alpha.py`, which works with Gradio 5 and 6.
 
 ### Slow responses (30+ seconds)
 
@@ -280,19 +312,28 @@ This software is a tool/platform. All AI models and generated content are provid
 **Solution:**
 
 1. Make sure Ollama is running (`ollama list` in terminal)
-1. Go to Setup tab
-1. Click “🔄 Refresh & Update All Dropdowns”
+1. Go to the “⚙️ Setup” tab
+1. Click “🔄 Refresh”
 
 -----
 
 ## 🚧 Roadmap
 
-### v0.4 (Planned)
+### Done
 
+- [x] Character memory system (facts, preferences, tagged moments)
+- [x] Memory Bank tab
+- [x] Dark game-style UI
+- [x] Gradio 5/6 support
+
+### Next (Planned)
+
+- [ ] Edit existing characters in the app
+- [ ] LM Studio and Text Generation WebUI support
 - [ ] Image generation integration (ComfyUI/A1111)
 - [ ] Character portrait auto-generation
 - [ ] Voice input/output (TTS/STT)
-- [ ] Better conversation memory
+- [ ] Smarter memory (AI-summarized conversations)
 
 ### v0.5 (Future)
 
@@ -330,7 +371,7 @@ Contributions welcome! Please:
 
 ## 📜 License
 
-[Choose your license - MIT, GPL, etc.]
+MIT License - see [LICENSE](LICENSE).
 
 This project is provided as-is with no warranties. Use at your own risk.
 
@@ -379,12 +420,12 @@ This project is provided as-is with no warranties. Use at your own risk.
 
 -----
 
-**Version:** 0.4.1  
-**Last Updated:** October 2025  
-**Requires:** Python 3.10+, Ollama (or compatible LLM backend)
+**Version:** 0.4.7 alpha  
+**Last Updated:** December 2026  
+**Requires:** Python 3.10+, Gradio 5 or 6, Ollama
 
 -----
 
 Made with ❤️ for the local AI community
 
-**[⭐ Star on GitHub](https://github.com/BarbarossaKad/Eliza)** if you find this useful!i
+**[⭐ Star on GitHub](https://github.com/BarbarossaKad/Eliza)** if you find this useful!
