@@ -6,8 +6,15 @@ CHANGELOG v0.6:
 - NEW: Stunning game-like visual design
 - NEW: Animated gradients and effects
 - NEW: Character avatars with emojis
+- NEW: Works fully offline after setup (system fonts, no Gradio analytics)
+- NEW: "Are you sure?" prompts before deleting characters, chats, or memories
 - Improved: Dark theme with neon accents
 - Improved: Professional message bubbles
+- Improved: Smarter auto-learn (fewer junk memories, likes and dislikes, age)
+- Improved: Finds Ollama automatically if it is started after ELIZA
+- Improved: Clear error messages from Ollama (e.g. "model not found")
+- Fixed: Works with Gradio 5 and 6
+- Fixed: Saves can no longer leave half-written character files
 
 Requirements:
 pip install gradio requests
@@ -317,6 +324,8 @@ class BackendDetector:
 # ============ AI CLIENT ============
 
 class LocalLLMClient:
+    TIMEOUT = 120  # seconds to wait for a reply
+    
     def __init__(self, backend_key):
         self.backend = backend_key
         self.url = LLM_BACKENDS[backend_key]['url']
@@ -328,21 +337,41 @@ class LocalLLMClient:
         if stop:
             options["stop"] = stop
         try:
-            if self.backend == 'ollama':
-                response = requests.post(
-                    f"{self.url}/api/generate",
-                    json={
-                        "model": model,
-                        "prompt": prompt,
-                        "stream": False,
-                        "options": options
-                    },
-                    timeout=120
-                )
-                response.raise_for_status()
-                return response.json()["response"]
-        except Exception as e:
-            raise Exception(f"AI error: {str(e)}")
+            response = requests.post(
+                f"{self.url}/api/generate",
+                json={
+                    "model": model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": options
+                },
+                timeout=self.TIMEOUT
+            )
+        except requests.ConnectionError:
+            raise Exception(f"Can't reach Ollama at {self.url}. Is Ollama running?")
+        except requests.Timeout:
+            raise Exception(
+                f"Ollama didn't answer within {self.TIMEOUT} seconds. "
+                "Try a smaller model or a lower Length setting."
+            )
+        except requests.RequestException as e:
+            raise Exception(f"Couldn't talk to Ollama: {e}")
+        
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        
+        if response.status_code != 200 or "error" in data:
+            # Ollama explains what went wrong in an "error" field (e.g. model not found)
+            detail = data.get("error") or response.text.strip() or f"HTTP {response.status_code}"
+            if response.status_code == 404 and "not found" in detail.lower():
+                detail += f". Run: ollama pull {model}"
+            raise Exception(f"Ollama error: {detail}")
+        
+        if "response" not in data:
+            raise Exception("Ollama sent an unexpected reply (no 'response' field)")
+        return data["response"]
 
 # ============ MEMORY SYSTEM ============
 
@@ -374,8 +403,12 @@ class MemoryBank:
             'timestamp': datetime.now().isoformat()
         })
     
-    def add_preference(self, category, value):
-        self.preferences[category] = value
+    def add_preference(self, category, value, keep=10):
+        """Add a value to a category ("likes": "hiking, jazz"), keeping the newest few."""
+        existing = [v.strip() for v in str(self.preferences.get(category, "")).split(",") if v.strip()]
+        existing = [v for v in existing if v.lower() != value.lower()]
+        existing.append(value)
+        self.preferences[category] = ", ".join(existing[-keep:])
     
     def add_topic(self, topic):
         if topic not in self.last_topics:
@@ -418,31 +451,104 @@ class MemoryBank:
         memory.last_topics = data.get('last_topics', [])
         return memory
 
+# Words that can follow "I'm a ..." without being an identity ("I'm a bit tired").
+NOT_IDENTITY_WORDS = {
+    "bit", "little", "lot", "tad", "kind", "sort", "touch", "tiny", "bunch", "fan",
+    "mess", "wreck", "lot", "while", "moment", "second", "minute", "few", "couple",
+    "good", "bad", "great", "big", "huge", "real", "total", "very", "pretty", "really",
+    "terrible", "awful", "simple", "normal", "regular", "person", "human",
+}
+# Words that make "my name is ..." not a name ("my name is not important").
+NOT_NAME_WORDS = {
+    "not", "a", "an", "the", "just", "kind", "sort", "actually", "really", "secret",
+    "unimportant", "irrelevant", "complicated", "weird", "hard", "long", "short",
+    "what", "whatever", "none", "nothing", "too", "also", "still", "on", "in",
+}
+# Things "I love ..." can refer to that aren't preferences ("I love you").
+NOT_PREFERENCE_WORDS = {
+    "you", "it", "that", "this", "them", "him", "her", "me", "us", "when", "how",
+    "what", "the way", "your", "yours", "being with you", "talking to you",
+}
+# A captured phrase stops at one of these words ("I'm from Texas but live in Ohio").
+CLAUSE_BREAK = re.compile(
+    r"\b(?:and|but|because|so|when|if|since|though|although|which|who|that|with|"
+    r"at|in|on|for|from|of|to|by|like|"
+    r"right now|now|too|also|lol|haha)\b.*$"
+)
+
+def _clean_phrase(phrase, max_words=4):
+    phrase = CLAUSE_BREAK.sub("", phrase).strip(" ,.;:!-'\"")
+    words = phrase.split()
+    return " ".join(words[:max_words])
+
+def _split_statements(text):
+    """Split into sentences and drop questions ("Do you think I'm a fool?")."""
+    parts = re.split(r"(?<=[.!?\n])\s+", text)
+    return [p for p in parts if p.strip() and not p.strip().endswith("?")]
+
 def extract_memories_from_conversation(character_name, user_message, ai_response):
     memory = character_memories.get(character_name)
     if not memory:
         return
     
-    user_msg_lower = user_message.lower()
+    # Phones type curly apostrophes (I’m); treat them like straight ones.
+    text = user_message.replace("’", "'").replace("‘", "'")
     
-    name_match = re.search(r"my name is (\w+)", user_msg_lower)
-    if name_match:
-        memory.add_user_fact(f"User's name is {name_match.group(1).capitalize()}")
-    
-    identity_patterns = [
-        r"i(?:'m| am) a (\w+(?:\s+\w+)?)",
-        r"i work as (?:a |an )?(\w+(?:\s+\w+)?)",
-        r"i(?:'m| am) from (\w+(?:\s+\w+)?)",
-    ]
-    
-    for pattern in identity_patterns:
-        match = re.search(pattern, user_msg_lower)
-        if match:
-            memory.add_user_fact(f"User is {match.group(1)}")
-    
-    preference_match = re.search(r"i (?:like|love|enjoy|prefer) (\w+(?:\s+\w+){0,3})", user_msg_lower)
-    if preference_match:
-        memory.add_preference("likes", preference_match.group(1))
+    for sentence in _split_statements(text):
+        lower = sentence.lower()
+        
+        # Name: "my name is Alex", "call me Alex", "I'm called Alex"
+        name_match = re.search(r"\b(?:my name is|my name's|call me|i'm called|i am called)\s+([A-Za-z][\w'-]*)", sentence, re.IGNORECASE)
+        if name_match:
+            name = name_match.group(1)
+            if name.lower() not in NOT_NAME_WORDS:
+                memory.add_user_fact(f"User's name is {name[:1].upper()}{name[1:]}")
+        
+        # Age: "I'm 25 years old", "I am 25"
+        age_match = re.search(r"\bi(?:'m| am) (\d{1,3})(?: years? old| y/?o\b|\s*[.!,]|\s*$)", lower)
+        if age_match and 5 <= int(age_match.group(1)) <= 120:
+            memory.add_user_fact(f"User is {age_match.group(1)} years old")
+        
+        # Job / identity: "I'm a nurse", "I work as an engineer"
+        job_match = re.search(r"\bi work as ((?:a |an )?)([a-z][a-z' -]*)", lower)
+        if job_match:
+            job = _clean_phrase(job_match.group(2), 3)
+            if job:
+                memory.add_user_fact(f"User works as {job_match.group(1)}{job}")
+        
+        identity_match = re.search(r"\bi(?:'m| am) (a|an) ([a-z][a-z' -]*)", lower)
+        if identity_match:
+            identity = _clean_phrase(identity_match.group(2), 3)
+            first_word = identity.split()[0] if identity else ""
+            if identity and first_word not in NOT_IDENTITY_WORDS:
+                memory.add_user_fact(f"User is {identity_match.group(1)} {identity}")
+        
+        # Hometown: "I'm from New York" (keep the user's capitalisation)
+        from_match = re.search(r"\bi(?:'m| am) (?:originally )?from ([A-Za-z][\w' -]*)", sentence, re.IGNORECASE)
+        if from_match:
+            place = _clean_phrase(from_match.group(1), 4)
+            if place and place.lower() not in NOT_PREFERENCE_WORDS:
+                memory.add_user_fact(f"User is from {place}")
+        
+        # "I'm a big fan of anime" counts as a like
+        fan_match = re.search(r"\bi(?:'m| am) (?:a |such a )?(?:big |huge |massive )?fan of ([a-z][a-z' -]*)", lower)
+        if fan_match:
+            thing = _clean_phrase(fan_match.group(1))
+            if thing and thing not in NOT_PREFERENCE_WORDS:
+                memory.add_preference("likes", thing)
+        
+        # Likes and dislikes (checked first so "I don't like" isn't read as a like)
+        dislike_match = re.search(r"\bi (?:really |just |absolutely )?(?:hate|dislike|can't stand|don't like|do not like) ([a-z][a-z' -]*)", lower)
+        if dislike_match:
+            thing = _clean_phrase(dislike_match.group(1))
+            if thing and thing not in NOT_PREFERENCE_WORDS:
+                memory.add_preference("dislikes", thing)
+        else:
+            like_match = re.search(r"\bi (?:really |also |just |absolutely |totally )?(?:like|love|enjoy|prefer|adore) ([a-z][a-z' -]*)", lower)
+            if like_match:
+                thing = _clean_phrase(like_match.group(1))
+                if thing and thing not in NOT_PREFERENCE_WORDS and not thing.startswith(("you ", "it ", "that ", "this ")):
+                    memory.add_preference("likes", thing)
 
 # ============ CHARACTER MANAGEMENT ============
 
@@ -500,18 +606,27 @@ def create_character(name, personality, backstory, appearance, example_dialogue)
         ""
     )
 
+def write_json_safely(path, data):
+    """Write to a temporary file first, then swap it in.
+    
+    If ELIZA crashes or the power goes out mid-save, the old file stays intact
+    instead of being left half-written.
+    """
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
 def save_character_to_file(name):
     os.makedirs(CHARACTERS_DIR, exist_ok=True)
     
-    with open(char_path(name), 'w', encoding='utf-8') as f:
-        json.dump(characters[name], f, indent=2, ensure_ascii=False)
-    
-    with open(char_path(name, "_history"), 'w', encoding='utf-8') as f:
-        json.dump(chat_histories.get(name, []), f, indent=2, ensure_ascii=False)
+    write_json_safely(char_path(name), characters[name])
+    write_json_safely(char_path(name, "_history"), chat_histories.get(name, []))
     
     if name in character_memories:
-        with open(char_path(name, "_memory"), 'w', encoding='utf-8') as f:
-            json.dump(character_memories[name].to_dict(), f, indent=2, ensure_ascii=False)
+        write_json_safely(char_path(name, "_memory"), character_memories[name].to_dict())
 
 def load_characters_from_files():
     if not os.path.isdir(CHARACTERS_DIR):
@@ -551,7 +666,9 @@ def load_characters_from_files():
 
 def delete_character(name):
     keep = gr.update()
-    if not name or name not in characters:
+    if not name:
+        return "<div class='alert alert-warning'>Nothing was deleted.</div>", keep, keep, keep
+    if name not in characters:
         return "<div class='alert alert-error'>❌ Select a character first</div>", keep, keep, keep
     
     try:
@@ -684,7 +801,9 @@ def add_manual_memory(character_name, fact_text):
     return f"<div class='alert alert-success'>✅ Added to memory!</div>", get_memory_display(character_name)
 
 def clear_memories(character_name):
-    if not character_name or character_name not in character_memories:
+    if not character_name:
+        return "<div class='alert alert-warning'>Nothing was cleared.</div>", gr.update()
+    if character_name not in character_memories:
         return "<div class='alert alert-error'>❌ Select a character</div>", get_memory_display(character_name)
     
     character_memories[character_name] = MemoryBank(character_name)
@@ -764,23 +883,31 @@ def _with_exchange(history, user_message, reply):
     ]
 
 def chat_with_character(character_name, user_message, history, model, temperature, max_tokens, auto_memory):
-    global active_llm
-    
     history = list(history or [])
+    model_update = gr.update()
     
     if not user_message or not user_message.strip():
-        return history, ""
+        return history, "", model_update
     
     user_message = user_message.strip()
     
-    if not active_llm:
-        return _with_exchange(history, user_message, "❌ No AI backend detected. Check Setup tab."), user_message
-    
     if not character_name or character_name not in characters:
-        return _with_exchange(history, user_message, "❌ Please select a character first."), user_message
+        return _with_exchange(history, user_message, "❌ Please select a character first."), user_message, model_update
+    
+    # Ollama may have been started after ELIZA: look for it again before giving up
+    if not active_llm or not model or model == "No models":
+        if detect_startup_backend():
+            if not model or model not in available_models:
+                model = available_models[0]
+            model_update = gr.update(choices=available_models, value=model)
+    
+    if not active_llm:
+        return _with_exchange(history, user_message,
+            "❌ Can't find Ollama. Start Ollama, then send your message again."), user_message, model_update
     
     if not model or model == "No models":
-        return _with_exchange(history, user_message, "❌ No model selected. Pull one with Ollama and click Refresh in the Setup tab."), user_message
+        return _with_exchange(history, user_message,
+            "❌ Ollama is running but has no models. Run `ollama pull llama3.2`, then send again."), user_message, model_update
     
     prompt = build_prompt(character_name, user_message)
     char_display_name = characters[character_name]['name']
@@ -807,13 +934,15 @@ def chat_with_character(character_name, user_message, history, model, temperatur
         
         save_character_to_file(character_name)
         
-        return _with_exchange(history, user_message, ai_response), ""
+        return _with_exchange(history, user_message, ai_response), "", model_update
         
     except Exception as e:
-        return _with_exchange(history, user_message, f"❌ {str(e)}"), user_message
+        return _with_exchange(history, user_message, f"❌ {str(e)}"), user_message, model_update
 
 def clear_chat(character_name):
-    if character_name and character_name in chat_histories:
+    if not character_name:
+        return gr.update()  # cancelled in the confirmation dialog
+    if character_name in chat_histories:
         chat_histories[character_name] = []
         save_character_to_file(character_name)
     return []
@@ -878,16 +1007,22 @@ def refresh_models():
 # ============ INITIALIZATION ============
 
 def detect_startup_backend():
-    """Detect the LLM backend before the UI is built so dropdowns are populated."""
+    """Look for Ollama and its models. Used at startup and when chatting.
+    
+    Returns True if Ollama is running and has at least one model.
+    """
     global active_llm, available_models
     for key, _ in BackendDetector.detect_llm_backends():
         if key == 'ollama':
-            models = BackendDetector.get_ollama_models()
-            if models:
-                available_models = models
-                active_llm = key
-                return True
+            active_llm = key
+            available_models = BackendDetector.get_ollama_models()
+            return bool(available_models)
     return False
+
+def confirm_js(question):
+    """Browser-side "Are you sure?" dialog. Sends no character (None) if cancelled."""
+    q = json.dumps(question)
+    return f"(name) => (name && confirm({q}.replace('{{name}}', name))) ? name : null"
 
 load_characters_from_files()
 detect_startup_backend()
@@ -989,13 +1124,14 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
                 trigger(
                     chat_with_character,
                     [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
-                    [chatbot, msg_input]
+                    [chatbot, msg_input, model_select]
                 ).then(get_character_info, [character_select], [character_info_display])
             
             clear_btn.click(
-                lambda name: clear_chat(name),
+                clear_chat,
                 [character_select],
-                [chatbot]
+                [chatbot],
+                js=confirm_js("Clear the whole chat with {name}? This can't be undone. (Memories are kept.)")
             )
         
         with gr.Tab("🧠 Memory Bank") as memory_tab:
@@ -1076,7 +1212,8 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
             clear_memory_btn.click(
                 clear_memories,
                 [memory_character_select],
-                [memory_status, memory_display]
+                [memory_status, memory_display],
+                js=confirm_js("Make {name} forget everything it has learned about you? This can't be undone.")
             )
         
         with gr.Tab("➕ Create Character"):
@@ -1149,7 +1286,8 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
             delete_btn.click(
                 delete_character,
                 [manage_character_select],
-                [delete_output, character_select, memory_character_select, manage_character_select]
+                [delete_output, character_select, memory_character_select, manage_character_select],
+                js=confirm_js("Delete {name} for good? Their chat history and memories will be deleted too. This can't be undone.")
             )
             
             # Wired here because it updates dropdowns from every tab
@@ -1224,14 +1362,16 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
 
 if __name__ == "__main__":
     print("=" * 70)
-    print(f"🎭 {APP_NAME} v{VERSION} - Enhanced UI Edition")
+    print(f"🎭 {APP_NAME} v{VERSION} - AI Character Sandbox")
     print("=" * 70)
     print("🎨 Enhanced UI: ENABLED")
     print("🧠 Memory System: ACTIVE")
     print("🔒 Security: Localhost only")
     
-    if active_llm:
+    if available_models:
         print(f"✅ Models: {', '.join(available_models[:3])}")
+    elif active_llm:
+        print("⚠️  Ollama is running but has no models. Run: ollama pull llama3.2")
     else:
         print("⚠️  No LLM detected (start Ollama, then use the Setup tab)")
     

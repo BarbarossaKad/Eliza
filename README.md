@@ -1,6 +1,6 @@
 # 🎭 ELIZA - AI Character Sandbox
 
-**Version 0.4.7 alpha** - A self-hosted AI character creation and roleplay chat system
+**Version 0.6** - A self-hosted AI character creation and roleplay chat system
 
 Named in honor of [ELIZA (1966)](https://en.wikipedia.org/wiki/ELIZA), the first chatbot, and the psychological phenomenon known as the “ELIZA effect” - where people attribute human-like feelings to computer programs.
 
@@ -82,7 +82,7 @@ ELIZA works with current Gradio releases (Gradio 5 and 6).
 1. **Run ELIZA:**
    
    ```bash
-   python eliza_v0.4.7alpha.py
+   python eliza_v0.6.py
    ```
 1. **Open in browser:** http://localhost:7861
    
@@ -113,7 +113,7 @@ ELIZA works with current Gradio releases (Gradio 5 and 6).
 - **📏 Length:** Max response length
 - **Auto-learn from conversation:** Lets the character remember facts about you
 1. **Type a message and hit Enter** or click “Send ➤”
-1. **🗑️ Clear Chat** wipes the conversation history (memories are kept)
+1. **🗑️ Clear Chat** wipes the conversation history after you confirm (memories are kept)
 
 ### Memory Bank
 
@@ -121,15 +121,23 @@ The “🧠 Memory Bank” tab shows what a character remembers about you: facts
 
 - **➕ Add Fact** - Teach the character something directly (e.g., “User is a software engineer”)
 - **⭐ Tag Moment** - Save an important moment with tags (e.g., “personal, dreams”)
-- **🗑️ Clear Memories** - Make the character forget everything it learned about you
+- **🗑️ Clear Memories** - Make the character forget everything it learned about you (asks first)
 
-With auto-learn on, characters pick up things like “my name is…”, “I’m a…”, “I work as…”, “I’m from…”, and “I love…” from your messages.
+With auto-learn on, characters pick up things like:
+
+- Your name: “my name is…”, “call me…”
+- Your age: “I’m 29 years old”
+- Your job: “I’m a nurse”, “I work as an engineer”
+- Where you're from: “I’m from Texas”
+- Likes and dislikes: “I love jazz”, “I’m a big fan of anime”, “I hate spiders”
+
+It skips questions (“Do you think I’m a fool?”) and everyday phrases that aren't facts about you (“I’m a bit tired”, “I love you”). If it gets something wrong, clear the memories and add the right facts by hand.
 
 ### Deleting Characters
 
 1. **Go to the “📋 Manage Characters” tab**
 1. **Select a character** from the dropdown
-1. **Click “❌ Delete This Character”** - this also deletes its chat history and memories
+1. **Click “❌ Delete This Character”** and confirm - this also deletes its chat history and memories
 
 Editing existing characters isn't supported yet. For now you can edit the character's `.json` file in the `characters/` folder and restart ELIZA.
 
@@ -166,7 +174,7 @@ remembering to read what the computer is literally telling you.
 **Default:** ELIZA only accepts connections from your own computer (`127.0.0.1`).
 
 **To use it from your phone or other devices on your network:**
-Edit `eliza_v0.4.7alpha.py`, near the bottom find:
+Edit `eliza_v0.6.py`, near the bottom find:
 
 ```python
 server_name="127.0.0.1",
@@ -210,7 +218,7 @@ ollama pull mistral
 
 ```
 Eliza/
-├── eliza_v0.4.7alpha.py         # Main application
+├── eliza_v0.6.py                # Main application
 ├── eliza-ollama-chat.tsx        # Experimental React chat interface (separate prototype)
 ├── characters/                  # Character data (auto-created next to where you run ELIZA)
 │   ├── CharacterName.json         # Character definition
@@ -272,17 +280,25 @@ This software is a tool/platform. All AI models and generated content are provid
 
 ## 🛠️ Troubleshooting
 
-### “No LLM backend detected”
+### “Can't find Ollama” / “Can't reach Ollama”
 
-**Solution:** Install and start Ollama, then go to the “⚙️ Setup” tab and click “🔍 Check AI Backends”.
+**Solution:** Install and start Ollama, then send your message again. ELIZA finds Ollama automatically, even if you start it after ELIZA. No restart needed.
 
-### “No model selected”
+### “Ollama is running but has no models”
 
-**Solution:** Ollama is running but has no models. Run `ollama pull llama3.2`, then click “🔄 Refresh” in the Setup tab.
+**Solution:** Run `ollama pull llama3.2`, then send your message again.
+
+### “Ollama error: model '…' not found”
+
+**Solution:** The model in the Model dropdown isn't installed. Run the `ollama pull` command shown in the message, or pick another model.
+
+### “Ollama didn't answer within 120 seconds”
+
+**Solution:** Your computer took too long to reply. Try a smaller model or lower the 📏 Length slider (see [Slow responses](#slow-responses-30-seconds)).
 
 ### Crash on startup: `unexpected keyword argument 'type'`
 
-**Solution:** You're running an older copy of ELIZA with a newer Gradio. Download the latest `eliza_v0.4.7alpha.py`, which works with Gradio 5 and 6.
+**Solution:** You're running an older copy of ELIZA with a newer Gradio. Download the latest `eliza_v0.6.py`, which works with Gradio 5 and 6.
 
 ### Slow responses (30+ seconds)
 
@@ -320,6 +336,9 @@ This software is a tool/platform. All AI models and generated content are provid
 - [x] Memory Bank tab
 - [x] Dark game-style UI
 - [x] Gradio 5/6 support
+- [x] Works fully offline after setup
+- [x] Confirmation before deleting characters, chats, or memories
+- [x] Smarter auto-learn (likes, dislikes, age; fewer junk memories)
 
 ### Next (Planned)
 
@@ -415,7 +434,7 @@ This project is provided as-is with no warranties. Use at your own risk.
 
 -----
 
-**Version:** 0.4.7 alpha  
+**Version:** 0.6  
 **Last Updated:** December 2026  
 **Requires:** Python 3.10+, Gradio 5 or 6, Ollama
 
