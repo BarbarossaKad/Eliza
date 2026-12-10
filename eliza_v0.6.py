@@ -7,6 +7,7 @@ CHANGELOG v0.6:
 - NEW: Animated gradients and effects
 - NEW: Character avatars with emojis
 - NEW: Works fully offline after setup (system fonts, no Gradio analytics)
+- NEW: Replies stream in word by word, with a Stop button
 - NEW: "Are you sure?" prompts before deleting characters, chats, or memories
 - Improved: Dark theme with neon accents
 - Improved: Professional message bubbles
@@ -31,6 +32,7 @@ import json
 import requests
 from datetime import datetime
 import re
+import time
 import html
 import inspect
 
@@ -324,13 +326,16 @@ class BackendDetector:
 # ============ AI CLIENT ============
 
 class LocalLLMClient:
-    TIMEOUT = 120  # seconds to wait for a reply
+    # Seconds Ollama may stay silent (e.g. while loading a model) before we give up.
+    # While words keep arriving there is no limit, so long replies are fine.
+    TIMEOUT = 120
     
     def __init__(self, backend_key):
         self.backend = backend_key
         self.url = LLM_BACKENDS[backend_key]['url']
     
-    def generate(self, prompt, model, temperature=0.8, max_tokens=200, stop=None):
+    def generate_stream(self, prompt, model, temperature=0.8, max_tokens=200, stop=None):
+        """Yield the reply piece by piece as Ollama writes it."""
         if self.backend != 'ollama':
             raise Exception(f"Backend '{self.backend}' is not supported yet")
         options = {"temperature": float(temperature), "num_predict": int(max_tokens)}
@@ -342,36 +347,64 @@ class LocalLLMClient:
                 json={
                     "model": model,
                     "prompt": prompt,
-                    "stream": False,
+                    "stream": True,
                     "options": options
                 },
-                timeout=self.TIMEOUT
+                stream=True,
+                timeout=(10, self.TIMEOUT)  # (connect, max silence between pieces)
             )
         except requests.ConnectionError:
             raise Exception(f"Can't reach Ollama at {self.url}. Is Ollama running?")
         except requests.Timeout:
-            raise Exception(
-                f"Ollama didn't answer within {self.TIMEOUT} seconds. "
-                "Try a smaller model or a lower Length setting."
-            )
+            raise Exception(self._timeout_message())
         except requests.RequestException as e:
             raise Exception(f"Couldn't talk to Ollama: {e}")
         
-        try:
-            data = response.json()
-        except ValueError:
-            data = {}
-        
-        if response.status_code != 200 or "error" in data:
-            # Ollama explains what went wrong in an "error" field (e.g. model not found)
-            detail = data.get("error") or response.text.strip() or f"HTTP {response.status_code}"
-            if response.status_code == 404 and "not found" in detail.lower():
-                detail += f". Run: ollama pull {model}"
-            raise Exception(f"Ollama error: {detail}")
-        
-        if "response" not in data:
-            raise Exception("Ollama sent an unexpected reply (no 'response' field)")
-        return data["response"]
+        # Closing the response (also when the user presses Stop) tells Ollama to stop writing
+        with response:
+            if response.status_code != 200:
+                try:
+                    detail = response.json().get("error", "")
+                except ValueError:
+                    detail = ""
+                raise Exception(self._error_message(detail or response.text.strip() or f"HTTP {response.status_code}",
+                                                    response.status_code, model))
+            try:
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except ValueError:
+                        continue
+                    if "error" in data:
+                        raise Exception(self._error_message(data["error"], 200, model))
+                    if data.get("response"):
+                        yield data["response"]
+                    if data.get("done"):
+                        return
+            except requests.exceptions.ConnectionError as e:
+                # requests reports a read timeout during streaming as a ConnectionError
+                if "timed out" in str(e).lower():
+                    raise Exception(self._timeout_message())
+                raise Exception(f"Lost the connection to Ollama: {e}")
+            except requests.RequestException as e:
+                raise Exception(f"Lost the connection to Ollama: {e}")
+    
+    def generate(self, prompt, model, temperature=0.8, max_tokens=200, stop=None):
+        """Return the whole reply at once."""
+        return "".join(self.generate_stream(prompt, model, temperature, max_tokens, stop))
+    
+    def _timeout_message(self):
+        return (f"Ollama didn't answer within {self.TIMEOUT} seconds. "
+                "Try a smaller model or a lower Length setting.")
+    
+    @staticmethod
+    def _error_message(detail, status_code, model):
+        # Ollama explains what went wrong (e.g. model not found)
+        if "not found" in detail.lower():
+            detail += f". Run: ollama pull {model}"
+        return f"Ollama error: {detail}"
 
 # ============ MEMORY SYSTEM ============
 
@@ -883,16 +916,23 @@ def _with_exchange(history, user_message, reply):
     ]
 
 def chat_with_character(character_name, user_message, history, model, temperature, max_tokens, auto_memory):
+    """Stream the character's reply into the chat as it is written.
+    
+    Yields (chat, text box, model dropdown) updates. If the user presses Stop,
+    whatever was written so far is kept and saved.
+    """
     history = list(history or [])
     model_update = gr.update()
     
     if not user_message or not user_message.strip():
-        return history, "", model_update
+        yield history, "", model_update
+        return
     
     user_message = user_message.strip()
     
     if not character_name or character_name not in characters:
-        return _with_exchange(history, user_message, "❌ Please select a character first."), user_message, model_update
+        yield _with_exchange(history, user_message, "❌ Please select a character first."), user_message, model_update
+        return
     
     # Ollama may have been started after ELIZA: look for it again before giving up
     if not active_llm or not model or model == "No models":
@@ -902,42 +942,72 @@ def chat_with_character(character_name, user_message, history, model, temperatur
             model_update = gr.update(choices=available_models, value=model)
     
     if not active_llm:
-        return _with_exchange(history, user_message,
+        yield _with_exchange(history, user_message,
             "❌ Can't find Ollama. Start Ollama, then send your message again."), user_message, model_update
+        return
     
     if not model or model == "No models":
-        return _with_exchange(history, user_message,
+        yield _with_exchange(history, user_message,
             "❌ Ollama is running but has no models. Run `ollama pull llama3.2`, then send again."), user_message, model_update
+        return
     
     prompt = build_prompt(character_name, user_message)
     char_display_name = characters[character_name]['name']
     
+    # Show the user's message straight away, with a typing indicator
+    yield _with_exchange(history, user_message, "…"), "", model_update
+    
+    reply = ""
+    saved = False
+    _replying.add(character_name)
     try:
         client = LocalLLMClient(active_llm)
-        ai_response = client.generate(
+        for piece in client.generate_stream(
             prompt, model, temperature, max_tokens,
             stop=["\nUser:", f"\n{char_display_name}:"]
-        ).strip()
-        if not ai_response:
-            ai_response = "…"
+        ):
+            reply += piece
+            yield _with_exchange(history, user_message, reply.lstrip() or "…"), "", gr.update()
         
-        if character_name not in chat_histories:
-            chat_histories[character_name] = []
-        
-        chat_histories[character_name].append((user_message, ai_response))
-        
-        if auto_memory:
-            extract_memories_from_conversation(character_name, user_message, ai_response)
-        
-        if len(chat_histories[character_name]) > 100:
-            chat_histories[character_name] = chat_histories[character_name][-100:]
-        
-        save_character_to_file(character_name)
-        
-        return _with_exchange(history, user_message, ai_response), "", model_update
-        
+        reply = reply.strip() or "…"
+        _save_exchange(character_name, user_message, reply, auto_memory)
+        saved = True
+        yield _with_exchange(history, user_message, reply), "", gr.update()
+    
     except Exception as e:
-        return _with_exchange(history, user_message, f"❌ {str(e)}"), user_message, model_update
+        saved = True  # nothing to save; put the message back so it can be resent
+        partial = reply.strip()
+        error_text = f"{partial}\n\n❌ {e}" if partial else f"❌ {e}"
+        yield _with_exchange(history, user_message, error_text), user_message, gr.update()
+    
+    finally:
+        # Reached without saving when the user presses Stop mid-reply
+        if not saved and reply.strip():
+            _save_exchange(character_name, user_message, reply.strip(), auto_memory)
+        _replying.discard(character_name)
+
+# Characters whose reply is being written right now
+_replying = set()
+
+def after_stop(character_name, wait_seconds=5):
+    """After Stop: wait for the cut-off reply to be saved, then show the saved chat."""
+    deadline = time.time() + wait_seconds
+    while character_name in _replying and time.time() < deadline:
+        time.sleep(0.05)
+    return load_chat_history(character_name), get_character_info(character_name)
+
+def _save_exchange(character_name, user_message, reply, auto_memory):
+    if character_name not in characters:
+        return  # deleted while the reply was being written
+    chat_histories.setdefault(character_name, []).append((user_message, reply))
+    
+    if auto_memory:
+        extract_memories_from_conversation(character_name, user_message, reply)
+    
+    if len(chat_histories[character_name]) > 100:
+        chat_histories[character_name] = chat_histories[character_name][-100:]
+    
+    save_character_to_file(character_name)
 
 def clear_chat(character_name):
     if not character_name:
@@ -1112,7 +1182,9 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
                             scale=4,
                             lines=2
                         )
-                        send_btn = gr.Button("Send ➤", variant="primary", scale=1, size="lg")
+                        with gr.Column(scale=1, min_width=120):
+                            send_btn = gr.Button("Send ➤", variant="primary", size="lg")
+                            stop_btn = gr.Button("⏹ Stop", variant="secondary", size="sm")
             
             character_select.change(
                 fn=lambda name: (get_character_info(name), load_chat_history(name)),
@@ -1120,12 +1192,21 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", **(_GRADIO_STYLE if _
                 outputs=[character_info_display, chatbot]
             )
             
+            chat_events = []
             for trigger in (msg_input.submit, send_btn.click):
-                trigger(
+                event = trigger(
                     chat_with_character,
                     [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
                     [chatbot, msg_input, model_select]
-                ).then(get_character_info, [character_select], [character_info_display])
+                )
+                event.then(get_character_info, [character_select], [character_info_display])
+                chat_events.append(event)
+            
+            # Stop keeps what the character has written so far
+            # Then show exactly what was saved, so the screen and the file match.
+            stop_btn.click(None, None, None, cancels=chat_events).then(
+                after_stop, [character_select], [chatbot, character_info_display]
+            )
             
             clear_btn.click(
                 clear_chat,

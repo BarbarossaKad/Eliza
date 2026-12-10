@@ -31,7 +31,7 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 ## ✨ Features
 
 - **Character Creation** - Design unique AI characters with a personality, backstory, appearance, and example dialogue
-- **Natural Conversations** - Chat with your characters using local LLM models through [Ollama](https://ollama.ai)
+- **Natural Conversations** - Chat with your characters using local LLM models through [Ollama](https://ollama.ai), with replies that appear word by word
 - **Memory System** 🧠 - Characters learn your name, job, where you're from, and what you like as you chat
 - **Memory Bank** - See what each character remembers, add facts by hand, tag important moments, or wipe their memory
 - **Multiple Characters** - Switch between characters from a dropdown; each keeps its own chat history and memories
@@ -112,7 +112,8 @@ ELIZA works with current Gradio releases (Gradio 5 and 6).
 - **🔥 Creativity:** Higher = more creative responses
 - **📏 Length:** Max response length
 - **Auto-learn from conversation:** Lets the character remember facts about you
-1. **Type a message and hit Enter** or click “Send ➤”
+1. **Type a message and hit Enter** or click “Send ➤”. The reply appears word by word as the character “types” it
+1. **⏹ Stop** cuts a reply short. Whatever the character has written so far is kept
 1. **🗑️ Clear Chat** wipes the conversation history after you confirm (memories are kept)
 
 ### Memory Bank
@@ -294,7 +295,7 @@ This software is a tool/platform. All AI models and generated content are provid
 
 ### “Ollama didn't answer within 120 seconds”
 
-**Solution:** Your computer took too long to reply. Try a smaller model or lower the 📏 Length slider (see [Slow responses](#slow-responses-30-seconds)).
+**Solution:** Ollama went silent for 2 minutes, usually while loading a big model on a slow computer. Long replies are fine as long as words keep coming. Try a smaller model, or send again (the model is often loaded by then). See [Slow responses](#slow-responses-30-seconds).
 
 ### Crash on startup: `unexpected keyword argument 'type'`
 
@@ -306,8 +307,9 @@ This software is a tool/platform. All AI models and generated content are provid
 
 - Use a smaller model (`llama3.2` instead of `llama3.1:8b`)
 - Ensure you have a GPU (CPU mode is very slow)
-- Reduce “Response Length” slider
+- Lower the 📏 Length slider, or press ⏹ Stop once you've read enough
 - Check Task Manager - make sure Ollama is using GPU
+- The first message after starting Ollama is slowest, because the model has to load
 
 ### Character keeps saying “How can I help?”
 
@@ -339,6 +341,7 @@ This software is a tool/platform. All AI models and generated content are provid
 - [x] Works fully offline after setup
 - [x] Confirmation before deleting characters, chats, or memories
 - [x] Smarter auto-learn (likes, dislikes, age; fewer junk memories)
+- [x] Streaming replies (word by word) with a Stop button
 
 ### Next (Planned)
 
