@@ -84,3 +84,9 @@ tmp/
 *.db
 *.sqlite
 *.sqlite3
+
+# Voice clips - personal recordings
+voices/
+
+# Your avatars - many VRM licenses forbid sharing the file
+avatars/

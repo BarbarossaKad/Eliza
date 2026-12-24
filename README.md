@@ -35,6 +35,8 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 - **Self-Hosted** - 100% private, runs entirely on your local machine
 - **Multi-Backend Support** - Works with Ollama, LM Studio, or Text Generation WebUI
 - **Network Access** - Use from any device on your local network (PC, phone, tablet)
+- **Spoken Replies** - Hear characters talk, using Windows' built-in voices or a cloned voice (GPT-SoVITS)
+- **3D Avatars** - A lip-synced VRM avatar for each character
 - **Persistent Storage** - All characters and conversations saved locally
 
 -----
@@ -66,7 +68,7 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 1. **Install dependencies:**
    
    ```bash
-   pip install gradio requests pillow
+   pip install -r requirements.txt
    ```
 1. **Install and configure Ollama** (recommended):
    
@@ -80,11 +82,11 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 1. **Run ELIZA:**
    
    ```bash
-   python Eliza_v0.4.1.py
+   python eliza_v0.4.7alpha.py
    ```
 1. **Open in browser:**
 - On PC: http://localhost:7861
-- On phone: http://your-pc-ip:7861
+- On phone: turn on network access first (see Configuration)
 
 -----
 
@@ -109,6 +111,7 @@ Recent data breaches at major AI platforms highlight why self-hosting matters. W
 1. **Adjust settings:**
 - **Creativity:** Higher = more creative responses
 - **Length:** Max response length
+- **Voice:** Who reads the replies, or Off
 1. **Type message and hit Enter** or click “Send”
 
 ### Editing Characters
@@ -150,20 +153,47 @@ remembering to read what the computer is literally telling you.
 
 ### Accessing from Other Devices
 
-**Default:** ELIZA is accessible from any device on your local network.
+**Default:** ELIZA is only accessible from this PC.
 
-**To restrict to PC only:**
-Edit `Eliza_v0.4.1.py`, find:
+**To allow other devices on your local network:**
+Edit `eliza_v0.4.7alpha.py`, find:
 
 ```python
-server_name="0.0.0.0",
+SERVER_NAME = "127.0.0.1"
 ```
 
 Change to:
 
 ```python
-server_name="127.0.0.1",
+SERVER_NAME = "0.0.0.0"
 ```
+
+There is no password, so anyone on your network can then read and use your chats.
+
+### Spoken Replies
+
+Pick a voice under **🔊 Voice** in the Chat tab. Actions like `*smiles*` and emoji are not read aloud.
+
+- **Windows voices:** built in, nothing to install.
+- **GPT-SoVITS (voice clone):** sounds much better, but needs a separate [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) install. NVIDIA GPU recommended.
+  1. In the GPT-SoVITS folder, run `python api_v2.py -a 127.0.0.1 -p 9880`
+  1. Add a 3-10 second clip as `voices/CharacterName.wav`, and exactly what it says as `voices/CharacterName.txt`
+  1. Optional: `voices/default.wav` and `voices/default.txt` cover characters without their own clip
+
+Only clone voices you have permission to use.
+
+### 3D Avatars
+
+Every character starts with a sample avatar. To give one their own, add a `.vrm` file named after them:
+
+```
+avatars/Sarah.vrm      # used for Sarah
+avatars/default.vrm    # used for characters without their own
+```
+
+Then switch character or refresh the page. You can make avatars for free in [VRoid Studio](https://vroid.com/en/studio) (export as VRM) or find them on [VRoid Hub](https://hub.vroid.com). Check each model's usage terms.
+
+Drag to rotate, right-drag to move, scroll to zoom. Click **🧍 3D Avatar** to fold the panel away. The mouth follows the spoken reply, so it only moves when a voice is selected.
 
 ### Recommended AI Models
 
@@ -193,7 +223,13 @@ ollama pull mistral
 
 ```
 eliza/
-├── Eliza_v0.3.py           # Main application
+├── eliza_v0.4.7alpha.py    # Main application
+├── voice.py                # Spoken replies
+├── avatar.py               # 3D avatar
+├── avatar_page/            # Avatar web page, 3D libraries and sample avatar
+├── requirements.txt
+├── avatars/                # Your .vrm files (optional)
+├── voices/                 # Your voice clips (optional)
 ├── characters/             # Character data (auto-created)
 │   ├── CharacterName.json        # Character definition
 │   └── CharacterName_history.json # Chat history
@@ -221,10 +257,10 @@ eliza/
 
 ### Network Security:
 
-- By default, accessible on local network only
+- By default, accessible from this PC only
 - Not exposed to internet unless you port-forward
 - Close the app when not in use to close ports
-- Use `server_name="127.0.0.1"` for PC-only access
+- Only use `SERVER_NAME = "0.0.0.0"` on a network you trust
 
 -----
 
@@ -251,7 +287,7 @@ This software is a tool/platform. All AI models and generated content are provid
 
 ### “No LLM backend detected”
 
-**Solution:** Install and start Ollama, then click “🔄 Refresh & Update All Dropdowns” in Setup tab.
+**Solution:** Install and start Ollama, LM Studio or Text Generation WebUI (with its API on), then click “🔄 Refresh” in the Setup tab.
 
 ### Character not appearing after creation
 
@@ -281,7 +317,7 @@ This software is a tool/platform. All AI models and generated content are provid
 
 1. Make sure Ollama is running (`ollama list` in terminal)
 1. Go to Setup tab
-1. Click “🔄 Refresh & Update All Dropdowns”
+1. Click “🔄 Refresh”
 
 -----
 
@@ -291,7 +327,8 @@ This software is a tool/platform. All AI models and generated content are provid
 
 - [ ] Image generation integration (ComfyUI/A1111)
 - [ ] Character portrait auto-generation
-- [ ] Voice input/output (TTS/STT)
+- [x] Voice output (TTS)
+- [ ] Voice input (STT)
 - [ ] Better conversation memory
 
 ### v0.5 (Future)
@@ -347,6 +384,9 @@ This project is provided as-is with no warranties. Use at your own risk.
 **Built with:**
 
 - [Gradio](https://gradio.app) - Web UI framework
+- [Project Riko](https://github.com/rayenfeng/riko_project) by Rayen Feng - the avatar page is adapted from it
+- [three.js](https://threejs.org) and [three-vrm](https://github.com/pixiv/three-vrm) - 3D avatars
+- Sample avatar by pixiv Inc. (VRM1_Constraint_Twist_Sample)
 - [Ollama](https://ollama.ai) - Local LLM runtime
 - Python 3.10+
 

@@ -10,33 +10,44 @@ CHANGELOG v0.6:
 - Improved: Professional message bubbles
 
 Requirements:
-pip install gradio requests
+pip install -r requirements.txt
 """
+
+import os
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")  # no telemetry; must be set before importing gradio
 
 import gradio as gr
 import json
-import os
 import requests
+import uvicorn
 from datetime import datetime
 import re
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi import FastAPI
+
+import avatar
+import voice
 
 # ============ CONFIGURATION ============
 
 VERSION = "0.6"
 APP_NAME = "ELIZA"
+SERVER_NAME = "127.0.0.1"  # "0.0.0.0" lets other devices on your network in
+SERVER_PORT = 7861
 
 LLM_BACKENDS = {
-    'ollama': {'url': 'http://localhost:11434', 'name': 'Ollama'},
-    'lm_studio': {'url': 'http://localhost:1234', 'name': 'LM Studio'},
-    'text_gen_webui': {'url': 'http://localhost:5000', 'name': 'Text Generation WebUI'}
+    'ollama': {'url': 'http://127.0.0.1:11434', 'name': 'Ollama'},
+    'lm_studio': {'url': 'http://127.0.0.1:1234', 'name': 'LM Studio'},
+    'text_gen_webui': {'url': 'http://127.0.0.1:5000', 'name': 'Text Generation WebUI'}
 }
 
 # Global state
 characters = {}
 chat_histories = {}
 character_memories = {}
-active_llm = None
-available_models = []
+available_models = {}  # dropdown label -> (backend key, model name)
+NO_MODELS = "No models"
 
 # ============ ENHANCED CUSTOM CSS ============
 
@@ -154,6 +165,17 @@ textarea:focus, input:focus {
     box-shadow: 0 4px 15px var(--accent-glow) !important;
 }
 
+/* Keep the avatar in view while the chat scrolls */
+.gradio-container {
+    overflow: clip !important;  /* Gradio's "hidden" would switch sticky off */
+}
+
+.avatar-column {
+    position: sticky !important;
+    top: 10px;
+    align-self: flex-start !important;
+}
+
 .memory-tag {
     display: inline-block;
     padding: 6px 12px;
@@ -238,32 +260,45 @@ textarea:focus, input:focus {
 
 class BackendDetector:
     @staticmethod
-    def check_server(url, endpoint=''):
+    def get_models(key):
+        """Models a backend offers, or None if it isn't running."""
+        url = LLM_BACKENDS[key]['url']
         try:
-            response = requests.get(f"{url}{endpoint}", timeout=2)
-            return response.status_code == 200
-        except:
-            return False
-    
-    @staticmethod
-    def detect_llm_backends():
-        available = []
-        for key, config in LLM_BACKENDS.items():
             if key == 'ollama':
-                if BackendDetector.check_server(config['url'], '/api/tags'):
-                    available.append((key, config['name']))
-        return available
-    
+                response = requests.get(f"{url}/api/tags", timeout=2)
+                response.raise_for_status()
+                return [m['name'] for m in response.json().get('models', [])]
+            if key == 'text_gen_webui':
+                # It always answers with whichever model is loaded, so list only that one
+                response = requests.get(f"{url}/v1/internal/model/info", timeout=2)
+                response.raise_for_status()
+                name = response.json().get('model_name')
+                return [name] if name and name != 'None' else []
+            response = requests.get(f"{url}/v1/models", timeout=2)
+            response.raise_for_status()
+            return [m['id'] for m in response.json().get('data', []) if 'embed' not in m['id'].lower()]
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
     @staticmethod
-    def get_ollama_models():
-        try:
-            response = requests.get('http://localhost:11434/api/tags', timeout=2)
-            if response.status_code == 200:
-                data = response.json()
-                return [model['name'] for model in data.get('models', [])]
-        except:
-            pass
-        return []
+    def detect():
+        """Check every backend at once. Returns {backend key: models} for the running ones."""
+        with ThreadPoolExecutor() as pool:
+            found = dict(zip(LLM_BACKENDS, pool.map(BackendDetector.get_models, LLM_BACKENDS)))
+        return {key: models for key, models in found.items() if models is not None}
+
+def update_available_models():
+    global available_models
+    running = BackendDetector.detect()
+    available_models = {
+        f"{LLM_BACKENDS[key]['name']}: {model}": (key, model)
+        for key, models in running.items() for model in models
+    }
+    return running
+
+def model_dropdown(selected=None):
+    choices = list(available_models) or [NO_MODELS]
+    return gr.Dropdown(choices=choices, value=selected if selected in choices else choices[0])
 
 # ============ AI CLIENT ============
 
@@ -272,7 +307,7 @@ class LocalLLMClient:
         self.backend = backend_key
         self.url = LLM_BACKENDS[backend_key]['url']
     
-    def generate(self, prompt, model, temperature=0.8, max_tokens=200):
+    def generate(self, prompt, model, temperature=0.8, max_tokens=200, stop=None):
         try:
             if self.backend == 'ollama':
                 response = requests.post(
@@ -281,12 +316,27 @@ class LocalLLMClient:
                         "model": model,
                         "prompt": prompt,
                         "stream": False,
-                        "options": {"temperature": temperature, "num_predict": max_tokens}
+                        "options": {"temperature": temperature, "num_predict": max_tokens, "stop": stop or []}
                     },
                     timeout=120
                 )
                 response.raise_for_status()
                 return response.json()["response"]
+            
+            # LM Studio and Text Generation WebUI both speak the OpenAI format
+            response = requests.post(
+                f"{self.url}/v1/completions",
+                json={
+                    "model": model,
+                    "prompt": prompt,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "stop": stop or []
+                },
+                timeout=120
+            )
+            response.raise_for_status()
+            return response.json()["choices"][0]["text"]
         except Exception as e:
             raise Exception(f"AI error: {str(e)}")
 
@@ -643,6 +693,12 @@ Character:
     if char.get('backstory'):
         prompt += f"\n- Backstory: {char['backstory']}"
     
+    if char.get('appearance'):
+        prompt += f"\n- Appearance: {char['appearance']}"
+    
+    if char.get('example_dialogue'):
+        prompt += f"\n\nExample of how {char['name']} talks (copy the style, not the words):\n{char['example_dialogue']}"
+    
     if memory:
         memory_context = memory.get_context_string()
         if memory_context.strip():
@@ -654,29 +710,50 @@ Character:
         for user_msg, ai_msg in history[-5:]:
             prompt += f"User: {user_msg}\n{char['name']}: {ai_msg}\n"
     
+    prompt += f"\n\nStay in character and write only {char['name']}'s next reply."
     prompt += f"\n\nUser: {user_message}\n{char['name']}:"
     
     return prompt
 
+def clean_reply(text, character_name):
+    """Drop a repeated name label and anything written on the user's behalf."""
+    text = text.strip()
+    if text.startswith(f"{character_name}:"):
+        text = text[len(character_name) + 1:]
+    for marker in ("User:", f"{character_name}:"):
+        text = re.split(rf"(?:^|\n)\s*{re.escape(marker)}", text)[0]
+    return text.strip()
+
+def to_messages(pairs):
+    """Saved (user, character) pairs -> the format gr.Chatbot displays."""
+    messages = []
+    for user_msg, ai_msg in pairs:
+        messages.append({"role": "user", "content": user_msg})
+        messages.append({"role": "assistant", "content": ai_msg})
+    return messages
+
 def chat_with_character(character_name, user_message, history, model, temperature, max_tokens, auto_memory):
-    global active_llm
-    
-    if not active_llm:
-        return history + [(user_message, "❌ No AI backend detected. Check Setup tab.")], ""
-    
-    if not character_name or character_name not in characters:
-        return history + [(user_message, "❌ Please select a character first.")], ""
-    
+    """Returns the chat, the cleared input box, and the reply to speak ("" if there is none)."""
     if not user_message or not user_message.strip():
-        return history, ""
+        return history, "", ""
     
     user_message = user_message.strip()
+    
+    if model not in available_models:
+        return history + to_messages([(user_message, "❌ No AI model selected. Start your AI backend, then click Refresh in the Setup tab.")]), "", ""
+    
+    if not character_name or character_name not in characters:
+        return history + to_messages([(user_message, "❌ Please select a character first.")]), "", ""
     
     prompt = build_prompt(character_name, user_message)
     
     try:
-        client = LocalLLMClient(active_llm)
-        ai_response = client.generate(prompt, model, temperature, max_tokens).strip()
+        backend, model_name = available_models[model]
+        stop = ["\nUser:", f"\n{character_name}:"]
+        ai_response = LocalLLMClient(backend).generate(prompt, model_name, temperature, max_tokens, stop)
+        ai_response = clean_reply(ai_response, character_name)
+        if not ai_response:
+            raise Exception("The model sent an empty reply. Try again.")
         
         if character_name not in chat_histories:
             chat_histories[character_name] = []
@@ -691,10 +768,19 @@ def chat_with_character(character_name, user_message, history, model, temperatur
         
         save_character_to_file(character_name)
         
-        return history + [(user_message, ai_response)], ""
+        return history + to_messages([(user_message, ai_response)]), "", ai_response
         
     except Exception as e:
-        return history + [(user_message, f"❌ {str(e)}")], ""
+        return history + to_messages([(user_message, f"❌ {str(e)}")]), "", ""
+
+def speak_reply(reply, voice_name, character_name):
+    if not reply:
+        return None
+    try:
+        return voice.speak(reply, voice_name, character_name)
+    except voice.VoiceError as e:
+        gr.Warning(str(e))
+        return None
 
 def clear_chat(character_name):
     if character_name and character_name in chat_histories:
@@ -704,67 +790,55 @@ def clear_chat(character_name):
 
 def load_chat_history(character_name):
     if character_name and character_name in chat_histories:
-        return chat_histories[character_name]
+        return to_messages(chat_histories[character_name])
     return []
 
 # ============ BACKEND MANAGEMENT ============
 
 def check_backends():
-    global active_llm, available_models
-    
-    llm_backends = BackendDetector.detect_llm_backends()
+    running = update_available_models()
     
     status = "<div class='panel-container'><h2>🔍 Backend Status</h2>"
     
-    if llm_backends:
+    if running:
         status += "<h3 style='color: var(--success);'>✅ LLM Active</h3><ul>"
-        for key, name in llm_backends:
-            if key == 'ollama':
-                models = BackendDetector.get_ollama_models()
-                if models:
-                    status += f"<li><strong>{name}</strong>: {len(models)} models</li>"
-                    if not active_llm:
-                        active_llm = key
-                        available_models = models
+        for key, models in running.items():
+            status += f"<li><strong>{LLM_BACKENDS[key]['name']}</strong>: {len(models)} models</li>"
         status += "</ul>"
     else:
         status += "<h3 style='color: var(--error);'>❌ No LLM Detected</h3>"
         status += "<p>Install <a href='https://ollama.ai' target='_blank'>Ollama</a></p>"
     
     status += "</div>"
-    return status
+    return status, model_dropdown(), model_dropdown()
 
 def refresh_models():
-    global active_llm, available_models
-    
-    llm_backends = BackendDetector.detect_llm_backends()
-    
-    if llm_backends:
-        for key, name in llm_backends:
-            if key == 'ollama':
-                models = BackendDetector.get_ollama_models()
-                if models:
-                    active_llm = key
-                    available_models = models
-                    return (
-                        gr.Dropdown(choices=models, value=models[0]),
-                        gr.Dropdown(choices=models, value=models[0]),
-                        f"<div class='alert alert-success'>✅ Found {len(models)} models</div>"
-                    )
-    
+    update_available_models()
+    if available_models:
+        message = f"<div class='alert alert-success'>✅ Found {len(available_models)} models</div>"
+    else:
+        message = "<div class='alert alert-error'>❌ No models found. Is your AI backend running?</div>"
+    return model_dropdown(), model_dropdown(), message
+
+def on_page_load():
+    """Runs on every page load, so models, characters and chats are always current."""
+    update_available_models()
+    names = get_character_list()
+    first = names[0] if names else None
     return (
-        gr.Dropdown(choices=["No models"], value="No models"),
-        gr.Dropdown(choices=["No models"], value="No models"),
-        "<div class='alert alert-error'>❌ No backends detected</div>"
+        model_dropdown(), model_dropdown(),
+        *(gr.Dropdown(choices=names, value=first) for _ in range(3)),
+        get_character_info(first), load_chat_history(first), avatar.frame(first)
     )
 
 # ============ INITIALIZATION ============
 
 load_characters_from_files()
+voice_choices = voice.list_voices()
 
 # ============ UI CONSTRUCTION ============
 
-with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme=gr.themes.Base()) as app:
+with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", delete_cache=(3600, 3600)) as app:
     
     gr.HTML(f"""
     <div class="header-container">
@@ -805,13 +879,19 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                     gr.Markdown("### ⚙️ AI Settings")
                     
                     model_select = gr.Dropdown(
-                        choices=available_models if available_models else ["No models"],
-                        value=available_models[0] if available_models else "No models",
+                        choices=[NO_MODELS],
+                        value=NO_MODELS,
                         label="Model"
                     )
                     
                     temperature = gr.Slider(0.1, 2.0, 0.9, step=0.1, label="🔥 Creativity")
                     max_tokens = gr.Slider(50, 500, 200, step=50, label="📏 Length")
+                    
+                    voice_select = gr.Dropdown(
+                        choices=voice_choices,
+                        value=voice_choices[1] if len(voice_choices) > 2 else voice.OFF,
+                        label="🔊 Voice"
+                    )
                     
                     gr.Markdown("---")
                     gr.Markdown("### 🧠 Memory")
@@ -830,34 +910,60 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
                         label="Conversation",
                         value=[],
                         height=650,
-                        type="tuples"
+                        buttons=["copy", "copy_all"]  # leaves out Gradio's share-online button
                     )
+                    
+                    reply_audio = gr.Audio(
+                        label="🔊 Spoken reply",
+                        autoplay=True,
+                        interactive=False,
+                        format="wav",
+                        buttons=["download"]
+                    )
+                    reply_to_speak = gr.State("")
                     
                     with gr.Row():
                         msg_input = gr.Textbox(
                             placeholder="Type your message... ✨",
                             show_label=False,
                             scale=4,
-                            lines=2
+                            lines=1,  # Enter sends; Shift+Enter adds a line
+                            max_lines=5
                         )
                         send_btn = gr.Button("Send ➤", variant="primary", scale=1, size="lg")
             
+                with gr.Column(scale=2, min_width=300, elem_classes="avatar-column"):
+                    with gr.Accordion("🧍 3D Avatar", open=True):
+                        avatar_display = gr.HTML(padding=False)
+            
             character_select.change(
-                fn=lambda name: (get_character_info(name), load_chat_history(name)),
+                fn=lambda name: (get_character_info(name), load_chat_history(name), None, avatar.frame(name)),
                 inputs=[character_select],
-                outputs=[character_info_display, chatbot]
+                outputs=[character_info_display, chatbot, reply_audio, avatar_display]
             )
             
             msg_input.submit(
                 chat_with_character,
                 [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
-                [chatbot, msg_input]
+                [chatbot, msg_input, reply_to_speak]
+            ).then(
+                lambda: None, None, [reply_audio]  # so an identical reply still plays
+            ).then(
+                speak_reply,
+                [reply_to_speak, voice_select, character_select],
+                [reply_audio]
             )
             
             send_btn.click(
                 chat_with_character,
                 [character_select, msg_input, chatbot, model_select, temperature, max_tokens, auto_memory],
-                [chatbot, msg_input]
+                [chatbot, msg_input, reply_to_speak]
+            ).then(
+                lambda: None, None, [reply_audio]  # so an identical reply still plays
+            ).then(
+                speak_reply,
+                [reply_to_speak, voice_select, character_select],
+                [reply_audio]
             )
             
             clear_btn.click(
@@ -1035,8 +1141,8 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
             
             with gr.Row():
                 model_dropdown_global = gr.Dropdown(
-                    choices=available_models if available_models else ["No models"],
-                    value=available_models[0] if available_models else "No models",
+                    choices=[NO_MODELS],
+                    value=NO_MODELS,
                     label="Available Models",
                     scale=3
                 )
@@ -1073,13 +1179,20 @@ with gr.Blocks(title=f"{APP_NAME} - AI Character Sandbox", css=CUSTOM_CSS, theme
             </div>
             """)
             
-            check_btn.click(check_backends, None, status_display)
+            check_btn.click(check_backends, None, [status_display, model_select, model_dropdown_global])
             
             refresh_models_btn.click(
                 refresh_models,
                 None,
                 [model_select, model_dropdown_global, refresh_status]
             )
+    
+    app.load(
+        on_page_load,
+        None,
+        [model_select, model_dropdown_global, character_select, memory_character_select,
+         manage_character_select, character_info_display, chatbot, avatar_display]
+    )
 
 if __name__ == "__main__":
     print("=" * 70)
@@ -1089,23 +1202,24 @@ if __name__ == "__main__":
     print("🧠 Memory System: ACTIVE")
     print("🔒 Security: Localhost only")
     
-    llm = BackendDetector.detect_llm_backends()
-    if llm:
-        for key, _ in llm:
-            if key == 'ollama':
-                models = BackendDetector.get_ollama_models()
-                if models:
-                    available_models = models
-                    active_llm = key
-                    print(f"✅ Models: {', '.join(models[:3])}")
+    update_available_models()
+    if available_models:
+        print(f"✅ Models: {', '.join(list(available_models)[:3])}")
     else:
         print("⚠️  No LLM detected")
     
     print("\n🌐 Starting web interface...")
     print("=" * 70)
     
-    app.launch(
-        server_name="127.0.0.1",
-        server_port=7861,
-        share=False
+    server = FastAPI()
+    avatar.add_routes(server)
+    gr.mount_gradio_app(
+        server, app, path="/",
+        server_name=SERVER_NAME,
+        server_port=SERVER_PORT,
+        css=CUSTOM_CSS,
+        theme=gr.themes.Base(),
+        head=avatar.HEAD
     )
+    print(f"Open http://127.0.0.1:{SERVER_PORT} in your browser (Ctrl+C here to quit)")
+    uvicorn.run(server, host=SERVER_NAME, port=SERVER_PORT, log_level="warning")

@@ -1,0 +1,156 @@
+<!doctype html>
+<!-- Adapted from Project Riko by Rayen Feng (MIT, see LICENSE-riko.txt): https://github.com/rayenfeng/riko_project -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ELIZA avatar</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: linear-gradient(160deg, #1e1e2e, #2d2350); }
+    canvas { display: block; }
+    #status {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      padding: 20px; text-align: center; font: 15px system-ui, sans-serif; color: #a0a0b0; pointer-events: none;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js",
+        "three/addons/": "./vendor/addons/",
+        "@pixiv/three-vrm": "./vendor/three-vrm.module.min.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="status">Loading avatar...</div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+
+    const status = document.getElementById('status');
+
+    // ── Lip sync ──
+    // ELIZA's page keeps the player that spoke last in window.elizaVoice. Measure the loudness of
+    // the whole clip once, then look up wherever the player is now. Pause, replay and seek just work.
+    const STEP = 1 / 60;  // seconds per loudness value
+    let clipUrl = '';
+    let loudness = [];
+
+    async function measure(url) {
+      clipUrl = url;
+      loudness = [];
+      try {
+        const bytes = await (await fetch(url)).arrayBuffer();
+        const clip = await new OfflineAudioContext(1, 1, 22050).decodeAudioData(bytes);
+        const samples = clip.getChannelData(0);
+        const size = Math.round(clip.sampleRate * STEP);
+        const levels = [];
+        for (let i = 0; i < samples.length; i += size) {
+          let sum = 0;
+          const end = Math.min(i + size, samples.length);
+          for (let j = i; j < end; j++) sum += samples[j] ** 2;
+          levels.push(Math.sqrt(sum / (end - i)));
+        }
+        const loudest = levels.reduce((a, b) => Math.max(a, b), 0.01);
+        if (url === clipUrl) loudness = levels.map((level) => Math.min(1, 1.3 * level / loudest));
+      } catch (e) {
+        console.warn('Could not read the reply audio for lip sync:', e);
+      }
+    }
+
+    function mouthTarget() {
+      const player = window.parent.elizaVoice;
+      if (!player || player.paused || player.ended) return 0;
+      const url = player.currentSrc || player.src;
+      if (url && url !== clipUrl) measure(url);
+      return loudness[Math.floor(player.currentTime / STEP)] ?? 0;
+    }
+
+    async function main() {
+      const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+      document.body.appendChild(renderer.domElement);
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 20);
+      const light = new THREE.DirectionalLight(0xffffff, Math.PI);
+      light.position.set(1, 1, 1);
+      scene.add(light);
+
+      function resize() {
+        if (!innerWidth || !innerHeight) return;  // panel is folded away
+        camera.aspect = innerWidth / innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(innerWidth, innerHeight);
+      }
+      addEventListener('resize', resize);
+      resize();
+
+      // ── Load the avatar ──
+      const loader = new GLTFLoader();
+      loader.register((parser) => new VRMLoaderPlugin(parser));
+      const file = await loader.loadAsync('/avatar-model' + location.search).catch((e) => {
+        console.error(e);
+        return null;
+      });
+      const vrm = file?.userData.vrm;
+      if (!vrm) throw new Error("the .vrm file couldn't be read. Try exporting it again.");
+      VRMUtils.rotateVRM0(vrm);  // older VRM 0.x models face away without this
+      scene.add(vrm.scene);
+      const bone = (name) => vrm.humanoid.getNormalizedBoneNode(name);
+
+      // Arms down. VRM 0.x models are mirrored on this axis, so the angle flips.
+      const side = vrm.meta.metaVersion === '0' ? -1 : 1;
+
+      // Camera framed by head height, so short and tall avatars look the same
+      const headY = bone('head').getWorldPosition(new THREE.Vector3()).y;
+      camera.position.set(0, headY * 0.96, headY * 1.2);
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0, headY * 0.9, 0);
+      controls.minDistance = 0.5;
+      controls.maxDistance = 5;
+      controls.enableDamping = true;
+      if (vrm.lookAt) vrm.lookAt.target = camera;  // eye contact
+
+      status.remove();
+
+      // ── Every frame ──
+      const clock = new THREE.Clock();
+      let time = 0;
+      let mouth = 0;
+      let nextBlink = 2;
+      renderer.setAnimationLoop(() => {
+        const delta = Math.min(clock.getDelta(), 0.1);  // hair must not explode after a hidden tab
+        time += delta;
+
+        mouth += (mouthTarget() - mouth) * Math.min(1, delta * 30);
+        vrm.expressionManager?.setValue('aa', mouth);
+
+        const blink = (time - nextBlink) / 0.18;  // 0 to 1 while the eyes close and open
+        vrm.expressionManager?.setValue('blink', blink > 0 && blink < 1 ? Math.sin(blink * Math.PI) : 0);
+        if (blink >= 1) nextBlink = time + 2 + Math.random() * 4;
+
+        const breath = Math.sin(time * 1.6);
+        bone('spine').rotation.x = breath * 0.012;
+        bone('leftUpperArm').rotation.z = side * (-1.25 + breath * 0.015);
+        bone('rightUpperArm').rotation.z = side * (1.25 - breath * 0.015);
+        bone('head').rotation.set(Math.sin(time * 0.7) * 0.02, Math.sin(time * 0.43) * 0.05, Math.sin(time * 0.31) * 0.03);
+
+        vrm.update(delta);
+        controls.update();
+        renderer.render(scene, camera);
+        window.avatarState = { mouth, blink, time, frames: renderer.info.render.frame };
+      });
+    }
+
+    main().catch((e) => {
+      console.error(e);
+      status.textContent = `Could not show the avatar: ${e.message}`;
+    });
+  </script>
+</body>
+</html>
